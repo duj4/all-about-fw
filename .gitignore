@@ -14,3 +14,4 @@ team-eonids*.txt
 !/testdata/graph/edge.json
 !/testdata/graph/audit.json
 testdata/
+fixtures/

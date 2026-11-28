@@ -53,8 +53,9 @@ function relationTitle(relation) {
   return relation.direction ? `${relation.from} → ${relation.to}` : "Unresolved endpoints";
 }
 
-function layoutOverview(overview, width) {
+function layoutOverview(overview) {
   const { apps, eonid, relations } = overview;
+  const width = graphLayoutWidth;
   const peers = new Map();
   for (const relation of relations) {
     if (relation.direction === "self") continue;

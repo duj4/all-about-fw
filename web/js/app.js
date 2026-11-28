@@ -3,11 +3,11 @@
 const byId = (id) => document.getElementById(id);
 const form = byId("search-form");
 const controls = form.elements;
+const filtersPanel = byId("filters");
 const details = byId("details");
 const detailBody = byId("detail-body");
-const view = graphView(byId("relationship-graph"), showDetails, drillDown, () => {
-  if (result?.ruleCount) renderGraph();
-});
+const view = graphView(byId("relationship-graph"), showDetails, drillDown);
+const stackedWorkspace = matchMedia("(max-width: 960px)");
 const pageSize = 16;
 const detailCache = new Map();
 
@@ -108,6 +108,23 @@ byId("clear-filters").addEventListener("click", () => {
   if (validEONID(controls.eonid.value)) submitForm();
 });
 
+function toggleFilters(open) {
+  filtersPanel.hidden = !open;
+  byId("show-filters").hidden = open;
+  byId(open ? "hide-filters" : "show-filters").focus({ preventScroll: !open });
+}
+
+byId("hide-filters").addEventListener("click", () => toggleFilters(false));
+byId("show-filters").addEventListener("click", () => toggleFilters(true));
+
+function queryContext(eonid, { direction, status, ruleId, flowId, group }) {
+  const directionLabel = { inbound: "Inbound", outbound: "Outbound" }[direction];
+  return [
+    `EONID ${eonid}`, directionLabel, status,
+    ruleId && `Rule ${ruleId}`, flowId && `Flow ${flowId}`, group && `Group ${group}`,
+  ].filter(Boolean).join(" · ");
+}
+
 async function search(fields, preferredMode = "overview") {
   searchRequest?.abort();
   const request = new AbortController();
@@ -122,7 +139,7 @@ async function search(fields, preferredMode = "overview") {
   page = 0;
   loadPage();
   byId("query-summary").hidden = true;
-  byId("query-context").textContent = `Searching EONID ${eonid}…`;
+  byId("query-context").textContent = queryContext(eonid, Object.fromEntries(fields));
   showMessage("Searching the dataset", "Checking direct source and destination rule relationships.");
   try {
     const found = await getJSON("search", fields, request.signal);
@@ -130,15 +147,7 @@ async function search(fields, preferredMode = "overview") {
     result = found;
     allRules = result.nodes.filter((node) => node.type === "RULE").map((node) => node.id);
     overview = buildOverview(result);
-    const filters = result.filters;
-    const filterNotes = [
-      filters.direction !== "all" && filters.direction,
-      filters.status,
-      filters.ruleId && `Rule ${filters.ruleId}`,
-      filters.flowId && `Flow ${filters.flowId}`,
-      filters.group && `Group ${filters.group}`,
-    ].filter(Boolean);
-    byId("query-context").textContent = [`EONID ${result.eonid}`, ...filterNotes].join(" · ");
+    byId("query-context").textContent = queryContext(result.eonid, result.filters);
     byId("rule-count").textContent = result.ruleCount;
     byId("inbound-count").textContent = result.inbound;
     byId("outbound-count").textContent = result.outbound;
@@ -151,7 +160,6 @@ async function search(fields, preferredMode = "overview") {
     }
   } catch (error) {
     if (searchRequest !== request) return;
-    byId("query-context").textContent = `EONID ${eonid}`;
     showMessage(error.code === "eonid_not_found" ? "EONID not found" : "Search could not be completed", error.message);
   }
 }
@@ -193,7 +201,7 @@ function loadPage() {
   const unresolved = overview?.unresolved.ruleIds.size ?? 0;
   byId("unresolved-rules").hidden = mode !== "overview" || !unresolved;
   byId("unresolved-rules").textContent = `Inspect unresolved endpoints (${unresolved})`;
-  byId("graph-tools").hidden = !hasResults;
+  byId("canvas-controls").hidden = !hasResults;
   byId("paging").hidden = mode !== "rule" || total <= pageSize;
   byId("previous-page").disabled = page === 0;
   byId("next-page").disabled = (page + 1) * pageSize >= total;
@@ -210,10 +218,9 @@ function resetGraph() {
 
 function renderGraph(reset = false) {
   const { opened, pending, data } = expansionState;
-  const width = view.layoutWidth();
   const layout = mode === "overview" && result?.ruleCount
-    ? layoutOverview(overview, width)
-    : layoutGraph(base, opened, data, width);
+    ? layoutOverview(overview)
+    : layoutGraph(base, opened, data);
   visibleNodes = layout.visible;
   for (const state of [opened, pending]) {
     for (const id of state.keys()) {
@@ -230,34 +237,41 @@ function closeDetails(restoreFocus = false) {
   selected = "";
   shownDetail = null;
   detailHistory = [];
-  view.focus("");
-  if (restoreFocus) selectedTrigger?.focus();
+  view.closeDetail(restoreFocus);
+  if (restoreFocus) {
+    const trigger = selectedTrigger?.isConnected ? selectedTrigger : byId("fit-view");
+    trigger.focus({ preventScroll: true });
+    if (stackedWorkspace.matches) byId("relationship-graph").scrollIntoView({ block: "nearest" });
+  }
   selectedTrigger = null;
 }
 
-function showDetails(id, trigger) {
+function showDetails(id, trigger, key) {
   detailHistory = [];
   selectedTrigger = trigger;
-  openDetail(id);
+  openDetail(id, key);
 }
 
 function followRelation(id) {
   if (selected === id) return;
   detailHistory.push(selected);
   openDetail(id);
-  byId("detail-heading").focus();
+  byId("detail-heading").focus({ preventScroll: true });
 }
 
-async function openDetail(id) {
+async function openDetail(id, key) {
   detailRequest?.abort();
   const request = new AbortController();
   detailRequest = request;
   selected = id;
   shownDetail = null;
+  const opening = details.hidden;
+  if (opening) view.saveViewport();
   details.hidden = false;
-  view.focus(id);
+  view.focusDetail(id, key, opening);
   byId("back-details").hidden = detailHistory.length === 0;
   details.scrollTop = 0;
+  if (opening && stackedWorkspace.matches) details.scrollIntoView({ block: "nearest" });
   const cached = detailCache.get(id);
   if (cached) {
     shownDetail = cached;
@@ -553,7 +567,7 @@ async function toggleExpansion(id, key) {
 
 byId("back-details").addEventListener("click", () => {
   openDetail(detailHistory.pop());
-  byId("detail-heading").focus();
+  byId("detail-heading").focus({ preventScroll: true });
 });
 byId("close-details").addEventListener("click", () => closeDetails(true));
 byId("overview-view").addEventListener("click", () => switchView("overview"));

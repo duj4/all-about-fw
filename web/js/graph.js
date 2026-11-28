@@ -15,6 +15,7 @@ const ruleBranches = [
   { key: "associated-flow", label: "Associated Flow", types: [flowReference, candidateFlow], lane: 1 },
 ];
 const memberTypes = ["GROUP_CONTAINS_IP", "GROUP_CONTAINS_CIDR", "GROUP_CONTAINS_IP_RANGE", "GROUP_CONTAINS_GROUP"];
+const graphLayoutWidth = 960;
 const nodeWidth = 212;
 const nodeHeight = 76;
 const nodeGap = 100;
@@ -138,8 +139,8 @@ function nodeLabels(node) {
   }
 }
 
-function layoutGraph(base, opened, expansionData, width) {
-  const lanes = [156, width / 2, width - 156];
+function layoutGraph(base, opened, expansionData) {
+  const lanes = [156, graphLayoutWidth / 2, graphLayoutWidth - 156];
   const nodes = new Map(base.nodes.map((node) => [node.id, node]));
   const visible = new Set(nodes.keys());
   const points = [];
@@ -389,7 +390,7 @@ function edgePath(link) {
   return sidePath(a, b, side, limit, treeLink ? 12 : 22, 0, targetPort);
 }
 
-function graphView(element, selectNode, selectRelation, resizeLayout) {
+function graphView(element, selectNode, selectRelation) {
   const svg = d3.select(element);
   const defs = svg.append("defs");
   for (const kind of ["rule", "inbound", "outbound", "self"]) {
@@ -409,54 +410,140 @@ function graphView(element, selectNode, selectRelation, resizeLayout) {
   let points = [];
   let links = [];
   let selected = "";
+  let selectedKey;
   let activeDrag = false;
   let fitMode = "default";
+  let detailViewport;
+  let detailScale;
+  let lastScale = 1;
   let linkSelection = edgeLayer.selectAll("path");
 
-  const zoom = d3.zoom().scaleExtent([.02, 3])
+  const minScale = .02;
+  const zoom = d3.zoom().scaleExtent([minScale, 3])
     .extent(() => [[0, 0], [element.clientWidth, element.clientHeight]])
     .filter((event) => points.length > 0 && !event.button && (event.type === "wheel" || !event.ctrlKey))
     .on("zoom", (event) => {
       world.attr("transform", event.transform);
       document.getElementById("zoom-level").textContent = `${Math.round(event.transform.k * 100)}%`;
-      if (event.sourceEvent) fitMode = null;
+      if (event.sourceEvent) {
+        fitMode = null;
+        if (detailViewport && event.transform.k !== lastScale) detailScale = event.transform.k;
+      }
+      lastScale = event.transform.k;
     });
   svg.call(zoom).on("dblclick.zoom", null);
 
-  function fit(mode = "full", reset = false) {
-    if (!points.length || !element.clientWidth || !element.clientHeight) return;
-    const bounds = world.node().getBBox();
-    const minX = bounds.x - 12;
-    const maxX = bounds.x + bounds.width + 12;
-    const top = bounds.y - 10;
-    const bottom = bounds.y + bounds.height + 10;
-    const detailPanel = document.getElementById("details");
-    const width = mode === "full" && !detailPanel.hidden
-      ? Math.max(element.clientWidth - detailPanel.offsetWidth, 180) : element.clientWidth;
-    const height = element.clientHeight;
-    const availableHeight = height - (width <= 660 && !document.getElementById("paging").hidden ? 104 : 64);
-    const widthScale = Math.min(1.2, (width - 32) / (maxX - minX));
-    const fullScale = Math.min(widthScale, (availableHeight - 28) / (bottom - top));
-    const k = mode === "default" ? Math.max(.9, fullScale, Math.min(1, widthScale)) : fullScale;
-    const x = (width - (maxX + minX) * k) / 2;
-    const transform = d3.zoomTransform(element);
-    const lastTop = bottom - (availableHeight - 28) / k;
-    const previousTop = reset ? top : (14 - transform.y) / transform.k;
-    const y = (bottom - top) * k > availableHeight - 28 ? 14 - Math.max(top, Math.min(previousTop, lastTop)) * k
-      : (availableHeight - (bottom - top) * k) / 2 - top * k;
+  const measure = () => ({ width: element.clientWidth, height: element.clientHeight });
+  let size = measure();
+
+  function transformTo(x, y, k) {
     svg.call(zoom.transform, d3.zoomIdentity.translate(x, y).scale(k));
-    fitMode = mode;
   }
 
-  let previousWidth = element.clientWidth;
-  const observer = new ResizeObserver(() => {
-    const width = element.clientWidth;
-    if (width !== previousWidth) {
-      previousWidth = width;
-      resizeLayout();
-    } else if (fitMode) fit(fitMode);
-  });
-  observer.observe(element);
+  function fitScale(bounds) {
+    const widthScale = (size.width - 32) / bounds.width;
+    const heightScale = (size.height - 32) / bounds.height;
+    return Math.max(minScale, fitMode === "full"
+      ? Math.min(1.2, widthScale, heightScale)
+      : Math.min(1, widthScale));
+  }
+
+  function fitGraph() {
+    if (!points.length || !size.width || !size.height) return;
+    const bounds = world.node().getBBox();
+    const k = fitScale(bounds);
+    transformTo((size.width - bounds.width * k) / 2 - bounds.x * k,
+      Math.max(16, (size.height - bounds.height * k) / 2) - bounds.y * k, k);
+    if (detailViewport) detailScale = k;
+  }
+
+  function nearestPoint(x, y, candidates) {
+    let best;
+    let distance = Infinity;
+    for (const point of candidates) {
+      const next = (point.x - x) ** 2 + (point.y - y) ** 2;
+      if (next < distance) {
+        best = point;
+        distance = next;
+      }
+    }
+    return best;
+  }
+
+  function detailPoint(x, y) {
+    return points.find(({ key }) => key === selectedKey) ??
+      nearestPoint(x, y, points.filter(({ node }) => node.id === selected));
+  }
+
+  function captureViewport(keepSelection = false) {
+    const transform = d3.zoomTransform(element);
+    const [x, y] = transform.invert([size.width / 2, size.height / 2]);
+    const point = (keepSelection && detailPoint(x, y)) || nearestPoint(x, y, points);
+    const anchor = point && { key: point.key, id: point.node.id, x: point.x, y: point.y };
+    return { transform, size, anchor, fitMode };
+  }
+
+  function restoreViewport(snapshot, k = snapshot.transform.k) {
+    const { transform, anchor } = snapshot;
+    const current = anchor && (points.find(({ key }) => key === anchor.key) ??
+      nearestPoint(anchor.x, anchor.y, points.filter(({ node }) => node.id === anchor.id)));
+    const dx = current ? current.x - anchor.x : 0;
+    const dy = current ? current.y - anchor.y : 0;
+    const ratio = k / transform.k;
+    transformTo(size.width / 2 + (transform.x - snapshot.size.width / 2) * ratio - dx * k,
+      size.height / 2 + (transform.y - snapshot.size.height / 2) * ratio - dy * k, k);
+  }
+
+  function keepVisible(translation, low, high, length, padding, k) {
+    return Math.max(padding - low * k, Math.min(translation, length - padding - high * k));
+  }
+
+  function revealDetail(preferredScale, includeOverview = false) {
+    if (!selected || !size.width || !size.height) return;
+    const transform = d3.zoomTransform(element);
+    const [x, y] = transform.invert([size.width / 2, size.height / 2]);
+    const point = detailPoint(x, y);
+    if (!point) return;
+    const path = [point];
+    if (point.node.type === "RULE") {
+      for (const { edge, a, b } of links) {
+        if (edge.type === sourceRule && b === point) path.push(a);
+        if (edge.type === ruleDestination && a === point) path.push(b);
+      }
+    }
+    const columns = includeOverview && point.fixed ? points : path;
+    const left = d3.min(columns, ({ x }) => x) - nodeWidth / 2;
+    const right = d3.max(columns, ({ x }) => x) + nodeWidth / 2;
+    const top = d3.min(path, ({ y }) => y) - nodeHeight / 2;
+    const bottom = d3.max(path, ({ y }) => y) + nodeHeight / 2;
+    const padding = Math.min(18, size.width / 10, size.height / 10);
+    const k = Math.max(minScale, Math.min(preferredScale, (size.width - 2 * padding) / (right - left),
+      (size.height - 2 * padding) / (bottom - top)));
+    // Keep the selected card near its current screen position when the path needs a new scale.
+    transformTo(keepVisible(transform.applyX(point.x) - point.x * k, left, right, size.width, padding, k),
+      keepVisible(transform.applyY(point.y) - point.y * k, top, bottom, size.height, padding, k), k);
+  }
+
+  function syncViewport() {
+    const next = measure();
+    if (next.width === size.width && next.height === size.height) return false;
+    const snapshot = captureViewport();
+    size = next;
+    if (!points.length) return true;
+    if (detailViewport) {
+      restoreViewport(snapshot);
+      revealDetail(detailScale, true);
+    } else if (fitMode === "full") {
+      fitGraph();
+    } else {
+      const k = fitMode === "default" ? fitScale(world.node().getBBox()) : snapshot.transform.k;
+      restoreViewport(snapshot, k);
+    }
+    return true;
+  }
+
+  // Read current dimensions so a queued notification cannot replay an earlier sidebar state.
+  new ResizeObserver(syncViewport).observe(element);
 
   const drag = d3.drag().container(world.node()).clickDistance(4)
     .filter((event, p) => !p.fixed && !event.ctrlKey && !event.button)
@@ -494,12 +581,33 @@ function graphView(element, selectNode, selectRelation, resizeLayout) {
       .attr("aria-pressed", (p) => String(p.node.id === active));
   }
 
-  function focus(id) {
+  function focusDetail(id, key, opening) {
     selected = id;
+    selectedKey = key;
     highlight();
+    if (!syncViewport()) revealDetail(d3.zoomTransform(element).k, opening);
+  }
+
+  function saveViewport() {
+    syncViewport();
+    detailViewport = captureViewport();
+    detailScale = detailViewport.transform.k;
+  }
+
+  function closeDetail(restore) {
+    const snapshot = detailViewport;
+    detailViewport = undefined;
+    selected = "";
+    selectedKey = undefined;
+    highlight();
+    if (!restore || !snapshot) return;
+    size = measure();
+    fitMode = snapshot.fitMode;
+    restoreViewport(snapshot);
   }
 
   function render(layout, { reset = false, eonid = "" } = {}) {
+    const snapshot = reset ? null : captureViewport(Boolean(detailViewport));
     if (reset) offsets.clear();
     points = layout.points;
     links = layout.links;
@@ -602,18 +710,24 @@ function graphView(element, selectNode, selectRelation, resizeLayout) {
     });
     cards.on("click", (event, p) => {
       event.stopPropagation();
-      if (!activeDrag) selectNode(p.node.id, event.currentTarget);
+      if (!activeDrag) selectNode(p.node.id, event.currentTarget, p.key);
     }).on("keydown", (event, p) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        selectNode(p.node.id, event.currentTarget);
-        document.getElementById("detail-heading").focus();
+        selectNode(p.node.id, event.currentTarget, p.key);
+        document.getElementById("detail-heading").focus({ preventScroll: true });
       }
     }).call(drag);
 
     highlight();
-    if (reset) fit("default", true);
-    else if (fitMode) fit(fitMode);
+    if (reset) {
+      size = measure();
+      fitMode = "default";
+      fitGraph();
+    } else {
+      restoreViewport(snapshot);
+      syncViewport();
+    }
   }
 
   function writeLabel(selection, value, width = nodeWidth - 33) {
@@ -630,12 +744,19 @@ function graphView(element, selectNode, selectRelation, resizeLayout) {
 
   return {
     render,
-    focus,
-    fit,
-    layoutWidth: () => Math.max(960, element.clientWidth - 24),
+    saveViewport,
+    focusDetail,
+    closeDetail,
+    fit() {
+      size = measure();
+      fitMode = "full";
+      fitGraph();
+    },
     scale(factor) {
+      syncViewport();
       fitMode = null;
       svg.call(zoom.scaleBy, factor);
+      if (detailViewport) detailScale = d3.zoomTransform(element).k;
     },
   };
 }

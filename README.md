@@ -74,9 +74,11 @@ Search accepts `direction=all|inbound|outbound`, `status`, `ruleId`, `flowId`, a
 
 ## Explore the graph
 
+The desktop workspace places **Search & Filters** on the left and opens node details to the right of the graph. Use **Hide Filters** and **Show Filters** to change the available canvas width. The toolbar shows the submitted query and counts while the panel is hidden. Unsubmitted input stays in the form. On narrower screens the panels stack above and below the graph and the page can scroll.
+
 **Overview** is the default for an EONID query. It uses the full filtered result to show directed EONID pairs, with separate links for opposite directions and one link for a self-reference. Link width shows unique Rule count only. Select a link to open exactly those Rules, even if they span multiple pages. Switch views to return to the Overview or select **Show all matching rules** to clear the drill-down. Overview displays the names in the matching Rule records and indicates when they differ. Rules without a unique source and destination EONID can be opened from **Inspect unresolved endpoints**.
 
-**Rule View** opens directly for Rule ID searches and displays source, Rule, and destination lanes. The queried Application is highlighted in both roles when present. Select a node to highlight its edges and open its details. Drag the canvas to pan through dense results. **Fit View** fits the current graph, including any dragged or expanded nodes. **Reset Graph** restores the current page to its starting layout and closes details. Rule View shows 16 Rules per page. Direction and Rule Status refresh a submitted EONID automatically. Submit text filters with **Search** or Enter. **Clear Filters** keeps the EONID and reruns the query.
+**Rule View** opens directly for Rule ID searches and displays source, Rule, and destination lanes. The queried Application is highlighted in both roles when present. Select a node to highlight its edges and open its details. The graph adjusts to show a selected Rule's source and destination columns. Closing details restores the pre-open zoom and position around the original graph content, with any nodes expanded during inspection still present. Drag the canvas to pan through dense results. **Fit View** fits the current graph, including any dragged or expanded nodes. **Reset Graph** restores the current page to its starting layout and closes details. Rule View shows 16 Rules per page. Direction and Rule Status refresh a submitted EONID automatically. Submit text filters with **Search** or Enter. **Clear Filters** keeps the EONID and reruns the query.
 
 Expand a Rule's Source Groups, Destination Groups, and Associated Flow independently. Group sections appear below the Application cards and name the Rule that references those Groups. Expand a Group to see its direct members and their membership links. Associated Flows and their previous versions appear in the Rule lane. Detail links also open objects outside the current search results. A recorded previous Flow ID with no history edge is displayed with a history-unavailable message. Amber dashed edges identify unconfirmed composite Flow references. Rule Status reflects the snapshot. **Active** indicates a rule was applied when exported, and **Pending Implementation** indicates it was awaiting implementation. Flow status is displayed as recorded. Live connectivity remains unverified.
 
@@ -87,8 +89,6 @@ Snapshot time is shown only when an explicit, consistent RFC 3339 snapshot/expor
 - `main.go` starts the service and embeds the browser assets.
 - `graph.go` loads, validates, and queries the in-memory graph.
 - `api.go` handles HTTP routes and JSON responses.
-- `graph_test.go` covers search counts, combined filters, and direct relationships using the fictional overview fixture.
-- `main_test.go` covers startup options, TLS handshakes, and HTTP and HTTPS routes.
 - `web/` holds the English UI and vendored D3.js.
 - `fixtures/overview/` contains fictional EONIDs, applications, rules, flows, and groups, including a documentation-only IP address.
 

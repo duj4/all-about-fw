@@ -28,70 +28,72 @@
     </div>
   </header>
 
-  <main>
-    <section class="search-card" aria-labelledby="search-title">
-      <div class="search-heading">
-        <h2 id="search-title">Search access relationships</h2>
+  <main class="workspace">
+    <div class="workspace-body">
+      <aside class="filters" id="filters" aria-labelledby="search-title">
+        <div class="search-heading">
+          <h2 id="search-title">Search &amp; Filters</h2>
+          <button class="text-button" type="button" id="hide-filters" aria-controls="filters">Hide Filters</button>
+        </div>
+        <form id="search-form">
+          <label class="eonid-control">EONID
+            <input id="eonid" name="eonid" required autocomplete="off" placeholder="Enter EONID">
+          </label>
+          <label>Direction
+            <select name="direction">
+              <option value="all">All directions</option>
+              <option value="inbound">Inbound</option>
+              <option value="outbound">Outbound</option>
+            </select>
+          </label>
+          <label>Rule status
+            <select id="rule-status" name="status"><option value="">Any status</option></select>
+          </label>
+          <label>Rule ID
+            <input name="ruleId" placeholder="Any rule" autocomplete="off">
+          </label>
+          <label>Flow ID
+            <input name="flowId" placeholder="Any flow" autocomplete="off">
+          </label>
+          <label>Group
+            <input name="group" placeholder="Exact ID or name" autocomplete="off">
+          </label>
+          <div class="search-actions">
+            <button class="primary-button" type="submit">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.1"/><path d="m10 10 3.3 3.3"/></svg>
+              Search
+            </button>
+            <button class="secondary-button" id="clear-filters" type="button">Clear Filters</button>
+          </div>
+        </form>
         <button class="text-button" type="button" id="demo" hidden>Try demo EONID</button>
-      </div>
-      <form id="search-form">
-        <label class="eonid-control">EONID
-          <input id="eonid" name="eonid" required autocomplete="off" placeholder="Enter EONID">
-        </label>
-        <label>Direction
-          <select name="direction">
-            <option value="all">All directions</option>
-            <option value="inbound">Inbound</option>
-            <option value="outbound">Outbound</option>
-          </select>
-        </label>
-        <label>Rule status
-          <select id="rule-status" name="status"><option value="">Any status</option></select>
-        </label>
-        <label>Rule ID
-          <input name="ruleId" placeholder="Any rule" autocomplete="off">
-        </label>
-        <label>Flow ID
-          <input name="flowId" placeholder="Any flow" autocomplete="off">
-        </label>
-        <label>Group
-          <input name="group" placeholder="Exact ID or name" autocomplete="off">
-        </label>
-        <div class="search-actions">
-          <button class="primary-button" type="submit">
-            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4.1"/><path d="m10 10 3.3 3.3"/></svg>
-            Search
-          </button>
-          <button class="secondary-button" id="clear-filters" type="button">Clear Filters</button>
-        </div>
-      </form>
-    </section>
+      </aside>
 
-    <section class="workspace" aria-labelledby="graph-title">
-      <header class="workspace-header">
-        <div class="graph-title">
-          <h2 id="graph-title">Relationship graph</h2>
-          <p id="query-context" aria-live="polite">Explore a single EONID in the loaded snapshot.</p>
-        </div>
-        <dl class="summary" id="query-summary" aria-label="Query summary" hidden>
-          <div><dt>Rules</dt><dd id="rule-count">0</dd></div>
-          <div><dt>Inbound</dt><dd id="inbound-count">0</dd></div>
-          <div><dt>Outbound</dt><dd id="outbound-count">0</dd></div>
-        </dl>
-      </header>
+      <section class="graph-workspace" aria-labelledby="graph-title">
+        <header class="workspace-header">
+          <button class="secondary-button" type="button" id="show-filters" aria-controls="filters" hidden>Show Filters</button>
+          <div class="graph-title">
+            <h2 id="graph-title">Relationship Graph</h2>
+            <p id="query-context" aria-live="polite"></p>
+          </div>
+          <dl class="summary" id="query-summary" aria-label="Query summary" hidden>
+            <div><dt>Rules</dt><dd id="rule-count">0</dd></div>
+            <div><dt>Inbound</dt><dd id="inbound-count">0</dd></div>
+            <div><dt>Outbound</dt><dd id="outbound-count">0</dd></div>
+          </dl>
+        </header>
 
-      <div class="view-bar" id="view-bar" hidden>
-        <div class="view-switch" role="group" aria-label="Graph view">
-          <button type="button" id="overview-view" aria-pressed="true">Overview</button>
-          <button type="button" id="rule-view" aria-pressed="false">Rule View</button>
+        <div class="view-bar" id="view-bar" hidden>
+          <div class="view-switch" role="group" aria-label="Graph view">
+            <button type="button" id="overview-view" aria-pressed="true">Overview</button>
+            <button type="button" id="rule-view" aria-pressed="false">Rule View</button>
+          </div>
+          <p id="relation-context" role="status" hidden></p>
+          <button type="button" id="all-rules" class="text-button" hidden>Show all matching rules</button>
+          <button type="button" id="unresolved-rules" class="text-button" hidden></button>
+          <p class="overview-hint" id="overview-hint" hidden>Line width shows unique rule count only. Select a connection to view its rules.</p>
         </div>
-        <p id="relation-context" role="status" hidden></p>
-        <button type="button" id="all-rules" class="text-button" hidden>Show all matching rules</button>
-        <button type="button" id="unresolved-rules" class="text-button" hidden></button>
-        <p class="overview-hint" id="overview-hint" hidden>Line width shows unique rule count only. Select a connection to view its rules.</p>
-      </div>
 
-      <div class="workspace-body">
         <div class="canvas">
           <svg id="relationship-graph" aria-label="Firewall relationship graph">
             <defs>
@@ -111,7 +113,9 @@
             <h3 id="message-title">Enter an EONID to begin</h3>
             <p id="message-text">Matching rules will appear between their source and destination applications.</p>
           </div>
-          <div id="graph-tools" class="graph-tools" aria-label="Graph controls" hidden>
+        </div>
+        <div class="canvas-controls" id="canvas-controls" hidden>
+          <div class="graph-tools" role="group" aria-label="Graph controls">
             <div class="zoom-control">
               <button id="zoom-out" type="button" aria-label="Zoom out" title="Zoom out">−</button>
               <output id="zoom-level" aria-label="Zoom level">100%</output>
@@ -127,45 +131,45 @@
           </nav>
         </div>
 
-        <aside class="details" id="details" aria-labelledby="detail-heading" hidden>
-          <div class="detail-header">
-            <div class="detail-identity">
-              <p id="detail-type" class="detail-type"></p>
-              <h3 id="detail-heading" tabindex="-1">Node details</h3>
-              <p id="detail-id" class="detail-id"></p>
-              <button type="button" id="back-details" class="text-button" hidden>← Back to previous details</button>
-            </div>
-            <button type="button" id="close-details" aria-label="Close details" title="Close details">×</button>
+        <footer class="legend overview-legend" id="overview-legend" aria-label="Overview legend" hidden>
+          <div class="legend-items">
+            <span><i class="legend-line access inbound"></i>Inbound</span>
+            <span><i class="legend-line access outbound"></i>Outbound</span>
+            <span><i class="legend-line access self"></i>Self-reference</span>
           </div>
-          <div id="detail-body" class="detail-body"></div>
-        </aside>
-      </div>
+        </footer>
+        <footer class="legend" id="rule-legend" aria-label="Graph legend">
+          <div class="legend-items">
+            <span><i class="legend-node application"></i>Application</span>
+            <span><i class="legend-node rule"></i>Rule</span>
+            <span><i class="legend-node group"></i>Group</span>
+            <span><i class="legend-node flow"></i>Flow</span>
+            <span><i class="legend-node address"></i>IP / CIDR / IP range</span>
+          </div>
+          <div class="legend-items">
+            <span><i class="legend-line access"></i>Rule direction</span>
+            <span><i class="legend-line membership"></i>Group membership</span>
+            <span><i class="legend-line reference"></i>Flow reference</span>
+            <span><i class="legend-line history"></i>Previous flow</span>
+            <span><i class="legend-line candidate"></i>Unconfirmed flow reference</span>
+          </div>
+        </footer>
+      </section>
 
-      <footer class="legend overview-legend" id="overview-legend" aria-label="Overview legend" hidden>
-        <div class="legend-items">
-          <span><i class="legend-line access inbound"></i>Inbound</span>
-          <span><i class="legend-line access outbound"></i>Outbound</span>
-          <span><i class="legend-line access self"></i>Self-reference</span>
+      <aside class="details" id="details" aria-labelledby="detail-heading" hidden>
+        <div class="detail-header">
+          <div class="detail-identity">
+            <p id="detail-type" class="detail-type"></p>
+            <h3 id="detail-heading" tabindex="-1">Node details</h3>
+            <p id="detail-id" class="detail-id"></p>
+            <button type="button" id="back-details" class="text-button" hidden>← Back to previous details</button>
+          </div>
+          <button type="button" id="close-details" aria-label="Close details" title="Close details">×</button>
         </div>
-      </footer>
-      <footer class="legend" id="rule-legend" aria-label="Graph legend">
-        <div class="legend-items">
-          <span><i class="legend-node application"></i>Application</span>
-          <span><i class="legend-node rule"></i>Rule</span>
-          <span><i class="legend-node group"></i>Group</span>
-          <span><i class="legend-node flow"></i>Flow</span>
-          <span><i class="legend-node address"></i>IP / CIDR / IP range</span>
-        </div>
-        <div class="legend-items">
-          <span><i class="legend-line access"></i>Rule direction</span>
-          <span><i class="legend-line membership"></i>Group membership</span>
-          <span><i class="legend-line reference"></i>Flow reference</span>
-          <span><i class="legend-line history"></i>Previous flow</span>
-          <span><i class="legend-line candidate"></i>Unconfirmed flow reference</span>
-        </div>
-      </footer>
-    </section>
-    <p class="snapshot-note">Rule statuses reflect the loaded snapshot. Active means applied at export. Live connectivity is unverified.</p>
+        <div id="detail-body" class="detail-body"></div>
+      </aside>
+    </div>
+    <footer class="snapshot-note">Rule statuses reflect the loaded snapshot. Active means applied at export. Live connectivity is unverified.</footer>
   </main>
 </body>
 </html>
