@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/css/style.css">
   <script defer src="/js/vendor/d3.min.js"></script>
   <script defer src="/js/graph.js"></script>
+  <script defer src="/js/overview.js"></script>
   <script defer src="/js/app.js"></script>
 </head>
 <body>
@@ -79,6 +80,17 @@
         </dl>
       </header>
 
+      <div class="view-bar" id="view-bar" hidden>
+        <div class="view-switch" role="group" aria-label="Graph view">
+          <button type="button" id="overview-view" aria-pressed="true">Overview</button>
+          <button type="button" id="rule-view" aria-pressed="false">Rule View</button>
+        </div>
+        <p id="relation-context" role="status" hidden></p>
+        <button type="button" id="all-rules" class="text-button" hidden>Show all matching rules</button>
+        <button type="button" id="unresolved-rules" class="text-button" hidden></button>
+        <p class="overview-hint" id="overview-hint" hidden>Line width shows unique rule count only. Select a connection to view its rules.</p>
+      </div>
+
       <div class="workspace-body">
         <div class="canvas">
           <svg id="relationship-graph" aria-label="Firewall relationship graph">
@@ -129,7 +141,14 @@
         </aside>
       </div>
 
-      <footer class="legend" aria-label="Graph legend">
+      <footer class="legend overview-legend" id="overview-legend" aria-label="Overview legend" hidden>
+        <div class="legend-items">
+          <span><i class="legend-line access inbound"></i>Inbound</span>
+          <span><i class="legend-line access outbound"></i>Outbound</span>
+          <span><i class="legend-line access self"></i>Self-reference</span>
+        </div>
+      </footer>
+      <footer class="legend" id="rule-legend" aria-label="Graph legend">
         <div class="legend-items">
           <span><i class="legend-node application"></i>Application</span>
           <span><i class="legend-node rule"></i>Rule</span>

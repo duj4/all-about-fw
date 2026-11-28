@@ -111,7 +111,7 @@ func routes(g *Graph, web fs.FS) http.Handler {
 	static := http.FileServerFS(web)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/", "/favicon.svg", "/css/style.css", "/js/app.js", "/js/graph.js", "/js/vendor/d3.min.js", "/js/vendor/LICENSE":
+		case "/", "/favicon.svg", "/css/style.css", "/js/app.js", "/js/graph.js", "/js/overview.js", "/js/vendor/d3.min.js", "/js/vendor/LICENSE":
 			w.Header().Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			static.ServeHTTP(w, r)

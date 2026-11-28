@@ -2,6 +2,8 @@
 
 const sourceRule = "APPLICATION_SOURCE_OF_RULE";
 const ruleDestination = "RULE_TARGETS_APPLICATION";
+const sourceFlow = "APPLICATION_SOURCE_OF_FLOW";
+const flowDestination = "FLOW_TARGETS_APPLICATION";
 const previousFlow = "FLOW_PREVIOUS_VERSION";
 const candidateFlow = "RULE_CANDIDATE_FLOW_REFERENCE";
 const sourceGroup = "RULE_USES_SOURCE_GROUP";
@@ -13,7 +15,6 @@ const ruleBranches = [
   { key: "associated-flow", label: "Associated Flow", types: [flowReference, candidateFlow], lane: 1 },
 ];
 const memberTypes = ["GROUP_CONTAINS_IP", "GROUP_CONTAINS_CIDR", "GROUP_CONTAINS_IP_RANGE", "GROUP_CONTAINS_GROUP"];
-const lanes = [156, 456, 756];
 const nodeWidth = 212;
 const nodeHeight = 76;
 const nodeGap = 100;
@@ -34,8 +35,8 @@ const relationLabels = {
   [candidateFlow]: "Unconfirmed composite flow reference",
   [sourceGroup]: "Source group",
   [destinationGroup]: "Destination group",
-  APPLICATION_SOURCE_OF_FLOW: "Application recorded as flow source",
-  FLOW_TARGETS_APPLICATION: "Application recorded as flow destination",
+  [sourceFlow]: "Application recorded as flow source",
+  [flowDestination]: "Application recorded as flow destination",
   [previousFlow]: "Previous flow version",
   GROUP_CONTAINS_GROUP: "Nested group",
   GROUP_CONTAINS_IP: "IP member",
@@ -68,14 +69,30 @@ function firstText(...values) {
 
 function applicationNames(props) {
   const names = props.names ?? props.observedNames ?? props.observedApplicationNames;
-  if (Array.isArray(names)) return names.filter((name) => typeof name === "string" && name.trim());
-  const name = firstText(props.name, props.applicationName, props.displayName);
-  return name ? [name] : [];
+  const observed = Array.isArray(names) ? names : [props.name, props.applicationName, props.displayName];
+  return [...new Set(observed.filter((name) => typeof name === "string" && name.trim()).map((name) => name.trim()))];
 }
 
 function applicationEONID(node) {
   const eonid = node.properties?.eonid;
   return firstText(typeof eonid === "string" ? eonid : "", node.id.replace(/^application:/, ""));
+}
+
+function endpointName(record, role) {
+  const name = record.properties?.[`${role}ApplicationName`];
+  return typeof name === "string" ? name.trim() : "";
+}
+
+function applicationLabel(node, names = applicationNames(node.properties ?? {})) {
+  const eonid = `EONID ${applicationEONID(node)}`;
+  const title = names.length > 1 ? "Multiple names" : names[0] || eonid;
+  return { title, sub: title === eonid ? "" : eonid, tag: "APPLICATION",
+    nameList: names.length > 1 ? names.join(" / ") : "" };
+}
+
+function endpointLabel(node, record, role) {
+  const name = endpointName(record, role);
+  return applicationLabel(node, name ? [name] : undefined);
 }
 
 function ruleServices(props) {
@@ -89,11 +106,8 @@ function nodeLabels(node) {
   const props = node.properties ?? {};
   const id = node.id.slice(node.id.indexOf(":") + 1);
   switch (node.type) {
-    case "APPLICATION": {
-      const [name] = applicationNames(props);
-      const eonid = applicationEONID(node);
-      return { title: name || `EONID ${eonid}`, sub: name ? `EONID ${eonid}` : "", tag: "APPLICATION" };
-    }
+    case "APPLICATION":
+      return applicationLabel(node);
     case "RULE": {
       const status = firstText(props.status, props.ruleStatus);
       return { title: `Rule ${firstText(props.id, id)}`, sub: ruleServices(props),
@@ -124,7 +138,8 @@ function nodeLabels(node) {
   }
 }
 
-function layoutGraph(base, opened, expansionData) {
+function layoutGraph(base, opened, expansionData, width) {
+  const lanes = [156, width / 2, width - 156];
   const nodes = new Map(base.nodes.map((node) => [node.id, node]));
   const visible = new Set(nodes.keys());
   const points = [];
@@ -135,14 +150,16 @@ function layoutGraph(base, opened, expansionData) {
   const rules = base.nodes.filter((node) => node.type === "RULE");
   const rulePositions = new Map();
   const accessLanes = [
-    [sourceRule, 0, "Source application", "source", "target"],
-    [ruleDestination, 2, "Destination application", "target", "source"],
+    [sourceRule, 0, "source", "source", "target"],
+    [ruleDestination, 2, "destination", "target", "source"],
   ].map(([type, lane, role, appEnd, ruleEnd]) => {
     const edges = base.edges.filter((edge) => edge.type === type);
+    const labels = (id, ruleID) => endpointLabel(nodes.get(id), nodes.get(ruleID), role);
+    const cardKey = (edge) => JSON.stringify([role, edge[appEnd], labels(edge[appEnd], edge[ruleEnd])]);
     return {
-      lane, role, appEnd, ruleEnd,
+      lane, role, appEnd, ruleEnd, labels, cardKey,
       byRule: d3.group(edges, (edge) => edge[ruleEnd], (edge) => edge[appEnd]),
-      byApp: d3.group(edges, (edge) => edge[appEnd], (edge) => edge[ruleEnd]),
+      byCard: d3.group(edges, cardKey, (edge) => edge[ruleEnd]),
     };
   });
   const laneTitles = ["Source applications", "Firewall rules", "Destination applications"];
@@ -159,8 +176,15 @@ function layoutGraph(base, opened, expansionData) {
     // The section represents these references visually; highlighting still uses the original endpoints.
     const sectionLink = edge.type === sourceGroup || edge.type === destinationGroup;
     links.push({
-      edge, a, b, key: JSON.stringify([scope, edge.id]), lane, sectionLink, branchPoints, sourcePort: 0, targetPort: 0,
+      edge, a, b, key: JSON.stringify([scope, edge.id]), lane, railX: lanes[lane],
+      sectionLink, branchPoints, sourcePort: 0, targetPort: 0,
     });
+  }
+
+  function addApplicationCard(id, ruleID, key, lane, y, role, labels) {
+    const app = addPoint(nodes.get(id), key, lanes[lane], y, `${role === "source" ? "Source" : "Destination"} application`);
+    app.labels = labels(id, ruleID);
+    return app;
   }
 
   function connectAccess(app, edges, lane, ruleEnd) {
@@ -179,11 +203,12 @@ function layoutGraph(base, opened, expansionData) {
     let bandBottom = nextRow;
     const branchStarts = new Map();
     if (opened.get(rule.id)?.size) {
-      for (const { lane, role, ruleEnd, byRule, byApp } of accessLanes) {
+      for (const { lane, role, ruleEnd, byRule, byCard, cardKey, labels } of accessLanes) {
         let y = root.y;
         for (const [id, edges] of byRule.get(rule.id) ?? []) {
-          const key = byApp.get(id).size === 1 ? [role, id] : [role, id, rule.id];
-          connectAccess(addPoint(nodes.get(id), JSON.stringify(key), lanes[lane], y, role), edges, lane, ruleEnd);
+          const sharedKey = cardKey(edges[0]);
+          const key = byCard.get(sharedKey).size === 1 ? sharedKey : JSON.stringify([sharedKey, rule.id]);
+          connectAccess(addApplicationCard(id, rule.id, key, lane, y, role, labels), edges, lane, ruleEnd);
           branchStarts.set(lane, y);
           bandBottom = Math.max(bandBottom, y);
           y += nodeGap;
@@ -252,7 +277,7 @@ function layoutGraph(base, opened, expansionData) {
   }
 
   const ruleIndex = new Map(rules.map((node, index) => [node.id, index]));
-  for (const { lane, role, appEnd, ruleEnd, byRule } of accessLanes) {
+  for (const { lane, role, appEnd, ruleEnd, byRule, cardKey, labels } of accessLanes) {
     const reserved = new Set();
     const remaining = [];
     for (const [ruleID, apps] of byRule) {
@@ -263,16 +288,17 @@ function layoutGraph(base, opened, expansionData) {
       }
     }
     const freeRows = [...rules.keys()].filter((row) => !reserved.has(row));
-    const apps = Array.from(d3.group(remaining, (edge) => edge[appEnd]),
-      ([id, edges]) => ({ id, edges, preferred: d3.mean(edges, (edge) => ruleIndex.get(edge[ruleEnd])) }));
+    const apps = Array.from(d3.group(remaining, cardKey), ([key, edges]) => ({
+      key, edges, preferred: d3.mean(edges, (edge) => ruleIndex.get(edge[ruleEnd])),
+    }));
     apps.sort((a, b) => a.preferred - b.preferred);
     let last = -1;
-    apps.forEach(({ id, edges, preferred }, i) => {
+    apps.forEach(({ key, edges, preferred }, i) => {
       const lastUsable = Math.max(freeRows.length, apps.length) - (apps.length - i);
       const row = Math.max(last + 1, Math.min(d3.bisectCenter(freeRows, preferred), lastUsable));
       last = row;
       const y = accessRows[freeRows[row]] ?? nextRow + (row - freeRows.length) * nodeGap;
-      const app = addPoint(nodes.get(id), JSON.stringify([role, id]), lanes[lane], y, role);
+      const app = addApplicationCard(edges[0][appEnd], edges[0][ruleEnd], key, lane, y, role, labels);
       connectAccess(app, edges, lane, ruleEnd);
     });
   }
@@ -347,7 +373,7 @@ function flowPath(link) {
 }
 
 function edgePath(link) {
-  const { a, b, lane, targetPort } = link;
+  const { a, b, lane, railX, targetPort } = link;
   if (lane === undefined) return horizontalPath(link, true);
   const side = lane === 2 ? 1 : -1;
   const halfWidth = nodeWidth / 2;
@@ -359,20 +385,25 @@ function edgePath(link) {
   if (lane === 1) return flowPath(link);
   // Parent-to-child links share the parent's rail. Other references stay outside the whole column.
   const treeLink = b.parent === a;
-  const limit = treeLink ? a.x + side * halfWidth : lanes[lane] + side * halfWidth;
+  const limit = (treeLink ? a.x : railX) + side * halfWidth;
   return sidePath(a, b, side, limit, treeLink ? 12 : 22, 0, targetPort);
 }
 
-function graphView(element, selectNode) {
+function graphView(element, selectNode, selectRelation, resizeLayout) {
   const svg = d3.select(element);
-  const marker = svg.append("defs").append("marker")
-    .attr("id", "rule-arrow").attr("viewBox", "0 -4 8 8").attr("refX", 7.5)
-    .attr("markerWidth", 8).attr("markerHeight", 8).attr("markerUnits", "userSpaceOnUse").attr("orient", "auto");
-  marker.append("path").attr("d", "M0,-4 L8,0 L0,4 Z").attr("fill", "#587997");
+  const defs = svg.append("defs");
+  for (const kind of ["rule", "inbound", "outbound", "self"]) {
+    const size = kind === "rule" ? 8 : 18;
+    defs.append("marker")
+      .attr("id", `${kind}-arrow`).attr("viewBox", "0 -4 8 8").attr("refX", 7.5)
+      .attr("markerWidth", size).attr("markerHeight", size).attr("markerUnits", "userSpaceOnUse").attr("orient", "auto")
+      .append("path").attr("class", `arrow-${kind}`).attr("d", "M0,-4 L8,0 L0,4 Z");
+  }
   const world = svg.append("g");
   const sectionLayer = world.append("g").attr("aria-hidden", "true");
   const headings = world.append("g").attr("aria-hidden", "true");
   const edgeLayer = world.append("g");
+  const overviewLayer = world.append("g");
   const nodeLayer = world.append("g");
   const offsets = new Map();
   let points = [];
@@ -392,34 +423,43 @@ function graphView(element, selectNode) {
     });
   svg.call(zoom).on("dblclick.zoom", null);
 
-  function fit(mode = "overview", reset = false) {
+  function fit(mode = "full", reset = false) {
     if (!points.length || !element.clientWidth || !element.clientHeight) return;
-    const minX = Math.min(15, d3.min(points, (p) => p.x - nodeWidth / 2 - 28));
-    const maxX = Math.max(898, d3.max(points, (p) => p.x + nodeWidth / 2 + 28));
-    const top = Math.min(15, d3.min(points, (p) => p.y - nodeHeight / 2));
-    const bottom = d3.max(points, (p) => p.y + nodeHeight / 2);
-    const width = element.clientWidth;
+    const bounds = world.node().getBBox();
+    const minX = bounds.x - 12;
+    const maxX = bounds.x + bounds.width + 12;
+    const top = bounds.y - 10;
+    const bottom = bounds.y + bounds.height + 10;
+    const detailPanel = document.getElementById("details");
+    const width = mode === "full" && !detailPanel.hidden
+      ? Math.max(element.clientWidth - detailPanel.offsetWidth, 180) : element.clientWidth;
     const height = element.clientHeight;
     const availableHeight = height - (width <= 660 && !document.getElementById("paging").hidden ? 104 : 64);
     const widthScale = Math.min(1.2, (width - 32) / (maxX - minX));
-    const overviewScale = Math.min(widthScale, (availableHeight - 28) / (bottom - top));
-    // Keep cards readable when an expanded page is too tall to fit. Fit View
-    // provides the full overview on demand.
-    const k = mode === "default" ? Math.max(overviewScale, Math.min(widthScale, .68)) : overviewScale;
+    const fullScale = Math.min(widthScale, (availableHeight - 28) / (bottom - top));
+    const k = mode === "default" ? Math.max(.9, fullScale, Math.min(1, widthScale)) : fullScale;
     const x = (width - (maxX + minX) * k) / 2;
     const transform = d3.zoomTransform(element);
     const lastTop = bottom - (availableHeight - 28) / k;
     const previousTop = reset ? top : (14 - transform.y) / transform.k;
-    const y = k > overviewScale ? 14 - Math.max(top, Math.min(previousTop, lastTop)) * k
+    const y = (bottom - top) * k > availableHeight - 28 ? 14 - Math.max(top, Math.min(previousTop, lastTop)) * k
       : (availableHeight - (bottom - top) * k) / 2 - top * k;
     svg.call(zoom.transform, d3.zoomIdentity.translate(x, y).scale(k));
     fitMode = mode;
   }
 
-  const observer = new ResizeObserver(() => { if (fitMode) fit(fitMode); });
+  let previousWidth = element.clientWidth;
+  const observer = new ResizeObserver(() => {
+    const width = element.clientWidth;
+    if (width !== previousWidth) {
+      previousWidth = width;
+      resizeLayout();
+    } else if (fitMode) fit(fitMode);
+  });
   observer.observe(element);
 
   const drag = d3.drag().container(world.node()).clickDistance(4)
+    .filter((event, p) => !p.fixed && !event.ctrlKey && !event.button)
     .subject((_, p) => p)
     .on("start", () => { activeDrag = false; })
     .on("drag", function (event, p) {
@@ -436,12 +476,12 @@ function graphView(element, selectNode) {
 
   function highlight() {
     const active = points.some(({ node }) => node.id === selected) ? selected : "";
-    const related = new Set([active]);
+    const related = new Set(points.filter(({ node }) => node.id === active).map(({ key }) => key));
     const touchesActive = (edge) => active && (edge.source === active || edge.target === active);
-    for (const { edge } of links) {
+    for (const { edge, a, b } of links) {
       if (touchesActive(edge)) {
-        related.add(edge.source);
-        related.add(edge.target);
+        related.add(a.key);
+        related.add(b.key);
       }
     }
     sectionLayer.selectAll(".group-section").classed("is-highlight", (section) => section.edges.some(touchesActive));
@@ -450,7 +490,7 @@ function graphView(element, selectNode) {
       .classed("is-muted", ({ edge }) => active && !touchesActive(edge));
     nodeLayer.selectAll(".graph-node")
       .classed("is-selected", (p) => p.node.id === active)
-      .classed("is-muted", (p) => active && !related.has(p.node.id))
+      .classed("is-muted", (p) => links.length && active && !related.has(p.key))
       .attr("aria-pressed", (p) => String(p.node.id === active));
   }
 
@@ -498,7 +538,37 @@ function graphView(element, selectNode) {
       .attr("marker-end", (d) => edgeStyle(d.edge) === "access" ? "url(#rule-arrow)" : null)
       .attr("d", edgePath);
     linkSelection.selectAll("title").data((d) => [d]).join("title")
-      .text(({ edge, a, b }) => `${relationLabels[edge.type]} · ${nodeLabels(a.node).title} → ${nodeLabels(b.node).title}`);
+      .text(({ edge, a, b }) => `${relationLabels[edge.type]} · ${(a.labels || nodeLabels(a.node)).title} → ${(b.labels || nodeLabels(b.node)).title}`);
+
+    const connections = overviewLayer.selectAll(".overview-connection").data(layout.connections ?? [], (d) => d.relation.key)
+      .join((enter) => {
+        const connection = enter.append("g").attr("role", "button").attr("tabindex", 0);
+        connection.append("title");
+        connection.append("path").attr("class", "overview-path");
+        connection.append("path").attr("class", "overview-hit");
+        const badge = connection.append("g").attr("class", "overview-count");
+        badge.append("rect").attr("rx", 11).attr("x", -27).attr("y", -11).attr("width", 54).attr("height", 22);
+        badge.append("text").attr("text-anchor", "middle").attr("y", 4);
+        return connection;
+      })
+      .attr("class", (d) => `overview-connection ${d.relation.direction}`)
+      .attr("aria-label", ({ relation }) => `${relationTitle(relation)} · ${relation.ruleIds.size} ${relation.ruleIds.size === 1 ? "rule" : "rules"}`)
+      .on("mousedown", (event) => event.stopPropagation())
+      .on("touchstart", (event) => event.stopPropagation())
+      .on("click", (_, d) => selectRelation(d.relation))
+      .on("keydown", (event, d) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          selectRelation(d.relation);
+        }
+      });
+    connections.select("title").text(function () { return this.parentNode.getAttribute("aria-label"); });
+    connections.select(".overview-path").attr("d", (d) => d.path)
+      .attr("marker-end", (d) => `url(#${d.relation.direction}-arrow)`)
+      .attr("stroke-width", (d) => 2 + 13 * (1 - Math.exp(-Math.sqrt(d.relation.ruleIds.size) / 7.5)));
+    connections.select(".overview-hit").attr("d", (d) => d.path);
+    connections.select(".overview-count").attr("transform", (d) => `translate(${d.x},${d.y})`)
+      .select("text").text((d) => d.relation.ruleIds.size);
 
     const cards = nodeLayer.selectAll("g.graph-node").data(points, (d) => d.key).join((enter) => {
       const card = enter.append("g").attr("tabindex", 0).attr("role", "button");
@@ -514,9 +584,10 @@ function graphView(element, selectNode) {
     });
     cards.each(function (p) {
       const card = d3.select(this);
-      const labels = nodeLabels(p.node);
-      const tag = p.node.type === "APPLICATION" ? labels.tag : (p.label || labels.tag);
-      const label = [p.node.type === "APPLICATION" && p.label, labels.title, labels.sub, tag, p.context].filter(Boolean).join(" · ");
+      const labels = p.labels || nodeLabels(p.node);
+      const tag = p.node.type === "APPLICATION" && !p.fixed ? labels.tag : (p.label || labels.tag);
+      const label = [p.node.type === "APPLICATION" && !p.fixed && p.label, labels.title, labels.sub,
+        tag, labels.nameList, p.context].filter(Boolean).join(" · ");
       const kind = ["APPLICATION", "RULE", "FLOW", "GROUP"].includes(p.node.type) ? p.node.type.toLowerCase() : "address";
       const searchFocus = p.node.type === "APPLICATION" && applicationEONID(p.node) === eonid;
       card.attr("class", `graph-node ${kind}`).attr("data-node-id", p.node.id)
@@ -561,6 +632,7 @@ function graphView(element, selectNode) {
     render,
     focus,
     fit,
+    layoutWidth: () => Math.max(960, element.clientWidth - 24),
     scale(factor) {
       fitMode = null;
       svg.call(zoom.scaleBy, factor);

@@ -7,10 +7,10 @@ A local Demo / PoC for the ESP Team. Search a loaded Firewall Graph snapshot by 
 Go 1.22 or newer is required.
 
 ```sh
-go run . -graph-dir ./testdata/graph
+go run . -graph-dir ./fixtures/overview -listen 127.0.0.1:8080
 ```
 
-Open http://127.0.0.1:8080 and select **Try demo EONID** or search for **100001**. The fixture represents 4 matching rules, with 2 inbound and 3 outbound roles. The self-referencing rule counts once in the total and once per role.
+Open http://127.0.0.1:8080 and select **Try demo EONID** or search for **SYN-HUB**. The fixture has 16 matching rules, including 14 inbound and 3 outbound roles. The self-referencing rule counts once in the total and once per role. Two Rules record different names for SYN-HUB, and an associated Flow records its own names.
 
 ## Startup options
 
@@ -18,10 +18,35 @@ Open http://127.0.0.1:8080 and select **Try demo EONID** or search for **100001*
 | --- | --- | --- |
 | `-graph-dir` | `./graph` | Directory containing the graph JSON files |
 | `-listen` | `0.0.0.0:8080` | Address and port. Use `-listen 127.0.0.1:8080` for local-only access. |
+| `-tls_crt` | empty | TLS server certificate file in PEM format |
+| `-tls_key` | empty | TLS server private key file in PEM format |
+| `-ca` | empty | PEM file of trusted CA certificates for verifying mTLS clients |
+
+Supply both server files to enable HTTPS with TLS 1.2 or later. HTTPS authenticates the server and encrypts the connection. Add `-ca` to require a verified client certificate with mTLS. Clients and browsers need to trust the issuer of the server certificate. The server's `-ca` file establishes trust for client certificates only. Business authorization remains defined by the upstream dataset scope. Startup exits on incomplete flags, unreadable files, invalid certificate material, or a mismatched server key.
+
+```sh
+# HTTP
+./all-about-fw -listen 0.0.0.0:8080
+
+# HTTPS, with no client certificate required
+./all-about-fw \
+  -listen 0.0.0.0:8443 \
+  -tls_crt /path/to/server.crt \
+  -tls_key /path/to/server.key
+
+# mTLS, with a verified client certificate required
+./all-about-fw \
+  -listen 0.0.0.0:8443 \
+  -ca /path/to/ca.crt \
+  -tls_crt /path/to/server.crt \
+  -tls_key /path/to/server.key
+```
+
+Store certificates and private keys outside Git.
 
 ## Access from a Windows browser on the homelab LAN
 
-Run the synthetic fixture on the Rocky Linux 9 VM from the repository directory and open `http://<rocky9-ip>:8080` in Windows using the VM's LAN IPv4 address. Use `-listen <rocky9-ip>:8080` to bind only that local IPv4 address. The PoC has no authentication and logs a warning when it listens outside loopback. Anyone who can reach the listener can read the loaded graph through its API.
+Run the synthetic fixture on the Rocky Linux 9 VM with `-listen <rocky9-ip>:8080` and open `http://<rocky9-ip>:8080` in Windows using the VM's LAN IPv4 address. HTTP and HTTPS log a warning when they listen outside loopback because both allow clients to read the loaded graph without presenting credentials.
 
 ## Run with an authorized Graph directory
 
@@ -29,9 +54,9 @@ Run the synthetic fixture on the Rocky Linux 9 VM from the repository directory 
 go run . -graph-dir /authorized/path/to/graph
 ```
 
-The service loads `node.json` and `edge.json` using schema version `1.0`, with optional `audit.json`. It checks the declared counts, unique IDs, edge endpoints, and recognized relation types. The loader keeps the original Node and Edge records. It uses the Application's string `eonid` for searches and supports older `application:<EONID>` records without that property. Application cards use the first usable observed name for display. Details show all usable names and the recorded name-conflict flag.
+The service loads `node.json` and `edge.json` using schema version `1.0`, with optional `audit.json`. It checks the declared counts, unique IDs, edge endpoints, and recognized relation types. The loader keeps the original Node and Edge records. It uses the Application's string `eonid` for searches and supports older `application:<EONID>` records without that property. Rule and Flow views use the name recorded for the corresponding endpoint, then fall back to a single observed name. Without a clear name, labels use the EONID and indicate when multiple names are available. Application details use the EONID and show the observed names and the recorded name-conflict flag.
 
-The upstream Filter and Graph Materialization stages define the business data scope of the Graph Dataset. The service loads that dataset directly and offers no runtime authorization. Any Application EONID in the snapshot can be searched. Rule selection follows its direct source and destination edges.
+The upstream Filter and Graph Materialization stages define the business data scope of the Graph Dataset. Each connected client can search any Application EONID in that dataset. Rule selection follows its direct source and destination edges.
 
 Keep business data out of source control. Restart the process to load another snapshot.
 
@@ -41,29 +66,31 @@ Keep business data out of source control. Restart the process to load another sn
 | --- | --- |
 | `GET /healthz` | Health check |
 | `GET /api/v1/metadata` | Schema version, counts, supported types, statuses, and available snapshot and audit summary fields |
-| `GET /api/v1/search?eonid=100001` | Unique matching Rules, inbound and outbound counts, the selected filters, and the directed application graph |
-| `GET /api/v1/nodes?id=rule:100` | Full node record, direct edges, and display fields for adjacent objects |
-| `GET /api/v1/expand?nodeId=rule:100` | One layer of Rule groups and flows, Group members, or previous Flow for the given node type |
+| `GET /api/v1/search?eonid=SYN-HUB` | All unique matching Rules, inbound and outbound counts, the selected filters, and the directed application graph |
+| `GET /api/v1/nodes?id=rule:001` | Full node record, direct edges, and display fields for adjacent objects |
+| `GET /api/v1/expand?nodeId=rule:001` | One layer of Rule groups and flows, Group members, or previous Flow for the given node type |
 
 Search accepts `direction=all|inbound|outbound`, `status`, `ruleId`, `flowId`, and `group`. Filters combine with AND. ID filters accept graph node IDs and business IDs in bare or prefixed form. Group also accepts an exact case-sensitive name. The group and flow filters use direct Rule references, including unconfirmed composite Flow candidates. Direction restricts counted roles. A returned Rule still shows its recorded source and destination. A known Application with no matching Rules returns empty arrays. An EONID absent from the loaded snapshot returns HTTP 404.
 
 ## Explore the graph
 
-Search results use source, Rule, and destination lanes. The queried Application is highlighted in both roles when present. Select a node to highlight its edges and open its details. Drag the canvas to pan through dense results. **Fit View** fits the current graph, including any dragged or expanded nodes. **Reset Graph** restores the current page to its starting layout and closes details. Results above 16 Rules are paged, with the total and displayed range shown. Direction and Rule Status refresh a submitted EONID automatically. Submit text filters with **Search** or Enter. **Clear Filters** keeps the EONID and reruns the query.
+**Overview** is the default for an EONID query. It uses the full filtered result to show directed EONID pairs, with separate links for opposite directions and one link for a self-reference. Link width shows unique Rule count only. Select a link to open exactly those Rules, even if they span multiple pages. Switch views to return to the Overview or select **Show all matching rules** to clear the drill-down. Overview displays the names in the matching Rule records and indicates when they differ. Rules without a unique source and destination EONID can be opened from **Inspect unresolved endpoints**.
+
+**Rule View** opens directly for Rule ID searches and displays source, Rule, and destination lanes. The queried Application is highlighted in both roles when present. Select a node to highlight its edges and open its details. Drag the canvas to pan through dense results. **Fit View** fits the current graph, including any dragged or expanded nodes. **Reset Graph** restores the current page to its starting layout and closes details. Rule View shows 16 Rules per page. Direction and Rule Status refresh a submitted EONID automatically. Submit text filters with **Search** or Enter. **Clear Filters** keeps the EONID and reruns the query.
 
 Expand a Rule's Source Groups, Destination Groups, and Associated Flow independently. Group sections appear below the Application cards and name the Rule that references those Groups. Expand a Group to see its direct members and their membership links. Associated Flows and their previous versions appear in the Rule lane. Detail links also open objects outside the current search results. A recorded previous Flow ID with no history edge is displayed with a history-unavailable message. Amber dashed edges identify unconfirmed composite Flow references. Rule Status reflects the snapshot. **Active** indicates a rule was applied when exported, and **Pending Implementation** indicates it was awaiting implementation. Flow status is displayed as recorded. Live connectivity remains unverified.
 
-Snapshot time is shown only when an explicit, consistent RFC 3339 snapshot/export timestamp is available. The supplied fixture exercises the FW03 node fields described by the Coordinator. Integration with the authorized FW03 export remains unverified.
+Snapshot time is shown only when an explicit, consistent RFC 3339 snapshot/export timestamp is available. The Owner's initial authorized FW03 integration is partially verified. Validation of this update uses fictional data. The Owner will verify the updated views with the authorized export.
 
 ## Files
 
 - `main.go` starts the service and embeds the browser assets.
 - `graph.go` loads, validates, and queries the in-memory graph.
 - `api.go` handles HTTP routes and JSON responses.
-- `graph_test.go` and `api_test.go` cover the loader, Team and external EONID searches, and API.
-- `scale_test.go` generates a fictional 2,624-node, 4,863-edge fixture to check full results, counts, filters, and expansions.
+- `graph_test.go` covers search counts, combined filters, and direct relationships using the fictional overview fixture.
+- `main_test.go` covers startup options, TLS handshakes, and HTTP and HTTPS routes.
 - `web/` holds the English UI and vendored D3.js.
-- `testdata/graph/` contains independent, fictional data, including documentation-only IP ranges.
+- `fixtures/overview/` contains fictional EONIDs, applications, rules, flows, and groups, including a documentation-only IP address.
 
 D3.js is pinned to 7.9.0 under the ISC License. `web/js/vendor/d3.min.js` and `web/js/vendor/LICENSE` are copied from the public D3 distribution, with no runtime CDN requests. [D3 7.9.0 release](https://github.com/d3/d3/releases/tag/v7.9.0) · [D3 7.9.0 distribution](https://registry.npmjs.org/d3/-/d3-7.9.0.tgz)
 

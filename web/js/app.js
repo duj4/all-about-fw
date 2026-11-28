@@ -5,11 +5,17 @@ const form = byId("search-form");
 const controls = form.elements;
 const details = byId("details");
 const detailBody = byId("detail-body");
-const view = graphView(byId("relationship-graph"), showDetails);
+const view = graphView(byId("relationship-graph"), showDetails, drillDown, () => {
+  if (result?.ruleCount) renderGraph();
+});
 const pageSize = 16;
 const detailCache = new Map();
 
 let result = null;
+let overview = null;
+let relation = null;
+let mode = "overview";
+let allRules = [];
 let matchingRules = new Set();
 let page = 0;
 let base = { nodes: [], edges: [] };
@@ -93,7 +99,7 @@ for (const name of ["direction", "status"]) {
     const fields = new URLSearchParams(submitted);
     if (controls[name].value) fields.set(name, controls[name].value);
     else fields.delete(name);
-    search(fields);
+    search(fields, mode);
   });
 }
 byId("clear-filters").addEventListener("click", () => {
@@ -102,14 +108,17 @@ byId("clear-filters").addEventListener("click", () => {
   if (validEONID(controls.eonid.value)) submitForm();
 });
 
-async function search(fields) {
+async function search(fields, preferredMode = "overview") {
   searchRequest?.abort();
   const request = new AbortController();
   searchRequest = request;
   submitted = fields;
   const eonid = fields.get("eonid");
   result = null;
-  matchingRules = new Set();
+  overview = null;
+  relation = null;
+  allRules = [];
+  mode = fields.has("ruleId") ? "rule" : preferredMode;
   page = 0;
   loadPage();
   byId("query-summary").hidden = true;
@@ -119,7 +128,8 @@ async function search(fields) {
     const found = await getJSON("search", fields, request.signal);
     if (searchRequest !== request) return;
     result = found;
-    matchingRules = new Set(result.nodes.filter((node) => node.type === "RULE").map((node) => node.id));
+    allRules = result.nodes.filter((node) => node.type === "RULE").map((node) => node.id);
+    overview = buildOverview(result);
     const filters = result.filters;
     const filterNotes = [
       filters.direction !== "all" && filters.direction,
@@ -146,18 +156,45 @@ async function search(fields) {
   }
 }
 
+function switchView(nextMode) {
+  if (!result?.ruleCount || mode === nextMode) return;
+  mode = nextMode;
+  page = 0;
+  loadPage();
+}
+
+function drillDown(selectedRelation) {
+  relation = selectedRelation;
+  switchView("rule");
+  byId("rule-view").focus({ preventScroll: true });
+}
+
 function loadPage() {
   base = { nodes: [], edges: [] };
-  const total = result?.ruleCount ?? 0;
-  if (total > 0) {
-    const ruleIds = new Set(Array.from(matchingRules).slice(page * pageSize, (page + 1) * pageSize));
+  matchingRules = mode === "rule" && relation ? relation.ruleIds : new Set(allRules);
+  const hasResults = Boolean(result?.ruleCount);
+  const total = matchingRules.size;
+  if (mode === "rule" && total > 0) {
+    const ruleIds = new Set([...matchingRules].slice(page * pageSize, (page + 1) * pageSize));
     const edges = result.edges.filter((edge) => ruleIds.has(edge.source) || ruleIds.has(edge.target));
     const visibleIds = new Set(ruleIds);
     edges.forEach((edge) => { visibleIds.add(edge.source); visibleIds.add(edge.target); });
     base = { nodes: result.nodes.filter((node) => visibleIds.has(node.id)), edges };
   }
-  byId("graph-tools").hidden = total === 0;
-  byId("paging").hidden = total <= pageSize;
+  byId("view-bar").hidden = !hasResults;
+  byId("overview-view").setAttribute("aria-pressed", String(mode === "overview"));
+  byId("rule-view").setAttribute("aria-pressed", String(mode === "rule"));
+  byId("overview-legend").hidden = mode !== "overview" || !hasResults;
+  byId("overview-hint").hidden = byId("overview-legend").hidden;
+  byId("rule-legend").hidden = mode !== "rule" || !hasResults;
+  byId("relation-context").hidden = !(mode === "rule" && relation);
+  byId("relation-context").textContent = relation ? `${relationTitle(relation)} · ${total} of ${result.ruleCount} matching rules` : "";
+  byId("all-rules").hidden = byId("relation-context").hidden;
+  const unresolved = overview?.unresolved.ruleIds.size ?? 0;
+  byId("unresolved-rules").hidden = mode !== "overview" || !unresolved;
+  byId("unresolved-rules").textContent = `Inspect unresolved endpoints (${unresolved})`;
+  byId("graph-tools").hidden = !hasResults;
+  byId("paging").hidden = mode !== "rule" || total <= pageSize;
   byId("previous-page").disabled = page === 0;
   byId("next-page").disabled = (page + 1) * pageSize >= total;
   byId("page-label").textContent = `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, total)} of ${total} rules`;
@@ -173,7 +210,10 @@ function resetGraph() {
 
 function renderGraph(reset = false) {
   const { opened, pending, data } = expansionState;
-  const layout = layoutGraph(base, opened, data);
+  const width = view.layoutWidth();
+  const layout = mode === "overview" && result?.ruleCount
+    ? layoutOverview(overview, width)
+    : layoutGraph(base, opened, data, width);
   visibleNodes = layout.visible;
   for (const state of [opened, pending]) {
     for (const id of state.keys()) {
@@ -266,7 +306,7 @@ function endpoints(edges, data) {
   return edges.map((edge) => ({ edge, node: data.related.get(edge.source === data.node.id ? edge.target : edge.source) }));
 }
 
-function relationshipList(items, { describe, keepTypes = false } = {}) {
+function relationshipList(items, { describe, keepTypes = false, label = ({ node }) => nodeLabels(node) } = {}) {
   if (!items.length) return null;
   const list = element("ul", "", "detail-relationships");
   const seen = new Set();
@@ -274,7 +314,7 @@ function relationshipList(items, { describe, keepTypes = false } = {}) {
     const key = JSON.stringify([node.id, keepTypes && edge.type]);
     if (seen.has(key)) continue;
     seen.add(key);
-    const labels = nodeLabels(node);
+    const labels = label({ edge, node });
     const li = element("li");
     const button = element("button", "", "relationship-link");
     button.type = "button";
@@ -334,7 +374,9 @@ function ruleDetail(data) {
       return section(label, list || element("p", "No flow reference is recorded.", "detail-empty"), action);
     }
     const source = lane === 0;
-    const apps = relationshipList(byType(source ? sourceRule : ruleDestination));
+    const apps = relationshipList(byType(source ? sourceRule : ruleDestination), {
+      label: ({ node: app }) => endpointLabel(app, node, source ? "source" : "destination"),
+    });
     return section(source ? "Source" : "Destination",
       apps || element("p", "No application is recorded.", "detail-empty"),
       element("h5", label, "detail-subheading"),
@@ -390,18 +432,32 @@ function otherDetail(data) {
   const props = node.properties ?? {};
   const body = [];
   if (node.type === "APPLICATION") {
+    const eonid = applicationEONID(node);
     const names = applicationNames(props);
-    body.push(fields([["EONID", applicationEONID(node)], ["Observed names", names.join("\n")],
+    const contextual = mode === "overview" && overview?.apps.get(eonid)?.recorded;
+    body.push(fields([["EONID", eonid], ["Observed names", names.join("\n")],
       ["Name conflicts", props.nameConflicts]]));
+    if (contextual?.size) body.push(section("Names in matching rules", element("p", [...contextual].sort().join("\n"), "detail-names")));
   }
   if (node.type === "FLOW") {
     const history = relationships.filter((edge) => edge.source === node.id && edge.type === previousFlow);
     const recorded = firstText(props.oldFlowid, props.previousFlowId);
     body.push(section("Flow Information", fields([
       ["Service / Port", nodeLabels(node).sub], ["Status", props.status], ["Ticket ID", props.ticketId],
-      ["Source security zone", props.sourceSecurityZone], ["Destination security zone", props.destinationSecurityZone],
       ["Previous Flow ID", recorded], ["Business justification", props.businessJustification],
     ])));
+    for (const [role, type, title] of [["source", sourceFlow, "Source"], ["destination", flowDestination, "Destination"]]) {
+      const apps = endpoints(relationships.filter((edge) => edge.type === type), data);
+      const recordedEONID = firstText(props[`${role}Eonid`], props[`${role}EONID`]);
+      const eonids = [...new Set(apps.map(({ node: app }) => applicationEONID(app)))];
+      const eonid = recordedEONID || eonids.join(", ");
+      const names = new Set(apps.filter(({ node: app }) => applicationEONID(app) === eonid)
+        .flatMap(({ node: app }) => applicationNames(app.properties ?? {})));
+      const fallbackName = names.size > 1 ? "Multiple names" : names.values().next().value;
+      body.push(section(title, fields([["EONID", eonid],
+        ["Application name", endpointName(node, role) || fallbackName],
+        ["Security zone", props[`${role}SecurityZone`]]], true)));
+    }
     body.push(section("Flow History",
       relationshipList(endpoints(history, data)) || element("p", recorded
         ? "The graph has no relationship for the recorded previous Flow ID."
@@ -413,6 +469,8 @@ function otherDetail(data) {
     body.push(section("Direct Relationships", relationshipList(endpoints(rest, data), {
       describe: (edge) => relationLabels[edge.type],
       keepTypes: true,
+      label: ({ edge, node: related }) => node.type === "FLOW" && related.type === "APPLICATION"
+        ? endpointLabel(related, node, edge.type === sourceFlow ? "source" : "destination") : nodeLabels(related),
     })));
   }
   return body.filter(Boolean);
@@ -421,9 +479,9 @@ function otherDetail(data) {
 function renderDetail(data, branch, error) {
   const { node } = data;
   const { title, detailTitle = title, sub } = nodeLabels(node);
-  byId("detail-heading").textContent = detailTitle;
+  byId("detail-heading").textContent = node.type === "APPLICATION" ? `EONID ${applicationEONID(node)}` : detailTitle;
   byId("detail-type").textContent = typeLabels[node.type];
-  byId("detail-id").textContent = node.type === "APPLICATION" || node.type === "GROUP" ? sub : "";
+  byId("detail-id").textContent = node.type === "GROUP" ? sub : "";
   const body = node.type === "RULE" ? ruleDetail(data) : node.type === "GROUP" ? groupDetail(data) : otherDetail(data);
   const raw = element("details", "", "detail-section");
   raw.open = detailBody.querySelector(".detail-json")?.parentElement.open && branch !== undefined;
@@ -498,6 +556,15 @@ byId("back-details").addEventListener("click", () => {
   byId("detail-heading").focus();
 });
 byId("close-details").addEventListener("click", () => closeDetails(true));
+byId("overview-view").addEventListener("click", () => switchView("overview"));
+byId("rule-view").addEventListener("click", () => switchView("rule"));
+byId("all-rules").addEventListener("click", () => {
+  relation = null;
+  page = 0;
+  loadPage();
+  byId("rule-view").focus({ preventScroll: true });
+});
+byId("unresolved-rules").addEventListener("click", () => drillDown(overview.unresolved));
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !details.hidden) closeDetails(true);
 });
