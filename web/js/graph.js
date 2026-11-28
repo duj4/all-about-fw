@@ -15,6 +15,11 @@ const ruleBranches = [
   { key: "associated-flow", label: "Associated Flow", types: [flowReference, candidateFlow], lane: 1 },
 ];
 const memberTypes = ["GROUP_CONTAINS_IP", "GROUP_CONTAINS_CIDR", "GROUP_CONTAINS_IP_RANGE", "GROUP_CONTAINS_GROUP"];
+const expandableBranches = {
+  RULE: ruleBranches,
+  GROUP: [{ key: "members", label: "direct members", types: memberTypes }],
+  FLOW: [{ key: "history", label: "previous flow", types: [previousFlow] }],
+};
 const graphLayoutWidth = 960;
 const nodeWidth = 212;
 const nodeHeight = 76;
@@ -139,10 +144,22 @@ function nodeLabels(node) {
   }
 }
 
+function relatedPointKey(parent, branch, id) {
+  return JSON.stringify(parent.path ? [...parent.path, id] : [parent.key, branch, id]);
+}
+
+function replacementPoint(point, currentPoints, ruleId) {
+  const exact = currentPoints.get(point.key);
+  if (exact && (!ruleId || exact.ruleIds?.has(ruleId))) return exact;
+  if (point.applicationKey) {
+    return [...currentPoints.values()].find((candidate) => candidate.applicationKey === point.applicationKey &&
+      (ruleId ? candidate.ruleIds.has(ruleId) : [...point.ruleIds].some((id) => candidate.ruleIds.has(id))));
+  }
+}
+
 function layoutGraph(base, opened, expansionData) {
   const lanes = [156, graphLayoutWidth / 2, graphLayoutWidth - 156];
   const nodes = new Map(base.nodes.map((node) => [node.id, node]));
-  const visible = new Set(nodes.keys());
   const points = [];
   const links = [];
   const headings = [];
@@ -169,28 +186,30 @@ function layoutGraph(base, opened, expansionData) {
   function addPoint(node, key, x, y, label = "") {
     const point = { node, key, x, y, label };
     points.push(point);
-    visible.add(node.id);
     return point;
   }
 
-  function addLink(edge, a, b, { scope = "", lane, branchPoints } = {}) {
+  function addLink(edge, a, b, { lane, branchPoints } = {}) {
     // The section represents these references visually; highlighting still uses the original endpoints.
     const sectionLink = edge.type === sourceGroup || edge.type === destinationGroup;
     links.push({
-      edge, a, b, key: JSON.stringify([scope, edge.id]), lane, railX: lanes[lane],
+      edge, a, b, key: JSON.stringify([a.key, b.key, edge.id]), lane, railX: lanes[lane],
       sectionLink, branchPoints, sourcePort: 0, targetPort: 0,
     });
   }
 
-  function addApplicationCard(id, ruleID, key, lane, y, role, labels) {
+  function addApplicationCard(id, ruleID, key, applicationKey, lane, y, role, labels) {
     const app = addPoint(nodes.get(id), key, lanes[lane], y, `${role === "source" ? "Source" : "Destination"} application`);
     app.labels = labels(id, ruleID);
+    app.applicationKey = applicationKey;
+    app.ruleIds = new Set();
     return app;
   }
 
   function connectAccess(app, edges, lane, ruleEnd) {
     for (const edge of edges) {
       const rule = rulePositions.get(edge[ruleEnd]);
+      app.ruleIds.add(rule.key);
       if (lane === 0) addLink(edge, app, rule);
       else addLink(edge, rule, app);
     }
@@ -203,13 +222,13 @@ function layoutGraph(base, opened, expansionData) {
     accessRows.push(nextRow);
     let bandBottom = nextRow;
     const branchStarts = new Map();
-    if (opened.get(rule.id)?.size) {
+    if (ruleBranches.some(({ key }) => opened(root.key, key))) {
       for (const { lane, role, ruleEnd, byRule, byCard, cardKey, labels } of accessLanes) {
         let y = root.y;
         for (const [id, edges] of byRule.get(rule.id) ?? []) {
           const sharedKey = cardKey(edges[0]);
           const key = byCard.get(sharedKey).size === 1 ? sharedKey : JSON.stringify([sharedKey, rule.id]);
-          connectAccess(addApplicationCard(id, rule.id, key, lane, y, role, labels), edges, lane, ruleEnd);
+          connectAccess(addApplicationCard(id, rule.id, key, sharedKey, lane, y, role, labels), edges, lane, ruleEnd);
           branchStarts.set(lane, y);
           bandBottom = Math.max(bandBottom, y);
           y += nodeGap;
@@ -218,59 +237,67 @@ function layoutGraph(base, opened, expansionData) {
     }
     const data = expansionData.get(rule.id);
     for (const branch of ruleBranches) {
-      if (!opened.get(rule.id)?.has(branch.key)) continue;
+      if (!opened(root.key, branch.key)) continue;
       const direct = data.edges.filter((edge) => branch.types.includes(edge.type));
       if (!direct.length) continue;
-      const directTargets = new Set(direct.map((edge) => edge.target));
       const confirmedFlows = new Set(direct.filter((edge) => edge.type === flowReference).map((edge) => edge.target));
       const scope = JSON.stringify([rule.id, branch.key]);
       const isGroup = branch.lane !== 1;
       const laneX = lanes[branch.lane];
       const start = branchStarts.get(branch.lane) ?? root.y;
       const related = new Map();
-      const branchEdges = new Map();
+      const branchLinks = [];
       const context = `${branch.label} · ${nodeLabels(rule).title}`;
       let y = start + (isGroup ? 128 : flowOffset);
 
-      // Walk each role from this rule. A shared node keeps its logical ID,
-      // with one card per rule/role. Direct references stay at the root level.
-      const stack = direct.slice().reverse().map((edge) => ({ edge, depth: 0, data }));
+      // Each card belongs to the exact sequence of parents that revealed it.
+      const stack = direct.slice().reverse().map((edge) => ({ edge, depth: 0, data, parent: root, branchKey: branch.key }));
       while (stack.length) {
-        const entry = stack.pop();
-        const { edge, depth } = entry;
-        branchEdges.set(edge.id, edge);
-        if (related.has(edge.target) || (depth > 0 && directTargets.has(edge.target))) continue;
-        const node = entry.data.nodes.get(edge.target);
+        const { edge, depth, data: records, parent, branchKey } = stack.pop();
+        let ancestor = parent;
+        while (ancestor && ancestor.node.id !== edge.target) ancestor = ancestor.parent;
+        const key = relatedPointKey(parent, branchKey, edge.target);
+        const existing = ancestor || related.get(key);
+        if (existing) {
+          branchLinks.push({ edge, a: parent, b: existing });
+          continue;
+        }
+        const node = records.nodes.get(edge.target);
         const indent = isGroup ? groupIndent * (1 - .62 ** depth) * (branch.lane === 0 ? 1 : -1) : 0;
         let label = "";
         if (edge.type === previousFlow) label = "Previous flow";
         if (edge.type === "GROUP_CONTAINS_GROUP") label = "Nested group";
         if (edge.type === candidateFlow && !confirmedFlows.has(node.id)) label = "Unconfirmed flow";
-        const point = addPoint(node, JSON.stringify([scope, node.id]), laneX + indent, y, label);
-        point.parent = related.get(edge.source) ?? root;
+        const point = addPoint(node, key, laneX + indent, y, label);
+        point.parent = parent;
+        point.path = parent.path ? [...parent.path, node.id] : [root.key, branch.key, node.id];
         point.context = context;
-        related.set(node.id, point);
+        related.set(key, point);
+        branchLinks.push({ edge, a: parent, b: point });
         y += nodeGap;
-        const children = expansionData.get(node.id);
-        if (children && opened.get(node.id)?.size) {
+        const childBranch = expandableBranches[node.type]?.[0];
+        if (childBranch && opened(point.key, childBranch.key)) {
+          const children = expansionData.get(node.id);
           for (const child of children.edges.slice().reverse()) {
-            stack.push({ edge: child, depth: depth + 1, data: children });
+            if (childBranch.types.includes(child.type)) {
+              stack.push({ edge: child, depth: depth + 1, data: children, parent: point, branchKey: childBranch.key });
+            }
           }
         }
       }
       const branchPoints = isGroup ? undefined : [root, ...related.values()];
-      for (const edge of branchEdges.values()) {
-        addLink(edge, edge.source === rule.id ? root : related.get(edge.source), related.get(edge.target),
-          { scope, lane: branch.lane, branchPoints });
+      for (const { edge, a, b } of branchLinks) {
+        addLink(edge, a, b, { lane: branch.lane, branchPoints });
       }
       const last = y - nodeGap;
       if (isGroup) {
         const x = laneX - nodeWidth / 2 - (branch.lane === 0 ? groupOuterPadding : groupIndent + groupInnerPadding);
         const top = start + 50;
         const width = nodeWidth + groupIndent + groupOuterPadding + groupInnerPadding;
-        groupSections.push({ key: scope, name: context, x, y: top, width, height: last + nodeHeight / 2 + 10 - top, edges: direct });
+        groupSections.push({ key: scope, name: context, x, y: top, width, height: last + nodeHeight / 2 + 10 - top,
+          owner: root, branch, pointKeys: new Set([root.key, ...related.keys()]) });
       } else {
-        headings.push({ key: scope, name: branch.label, x: laneX - 12, y: start + 65, branch: branch.key });
+        headings.push({ key: scope, name: context, x: laneX - nodeWidth / 2 + 8, y: start + 57, owner: root, branch });
       }
       bandBottom = Math.max(bandBottom, last);
     }
@@ -282,7 +309,7 @@ function layoutGraph(base, opened, expansionData) {
     const reserved = new Set();
     const remaining = [];
     for (const [ruleID, apps] of byRule) {
-      if (opened.get(ruleID)?.size) {
+      if (ruleBranches.some(({ key }) => opened(ruleID, key))) {
         reserved.add(ruleIndex.get(ruleID));
       } else {
         for (const edges of apps.values()) remaining.push(...edges);
@@ -299,7 +326,7 @@ function layoutGraph(base, opened, expansionData) {
       const row = Math.max(last + 1, Math.min(d3.bisectCenter(freeRows, preferred), lastUsable));
       last = row;
       const y = accessRows[freeRows[row]] ?? nextRow + (row - freeRows.length) * nodeGap;
-      const app = addApplicationCard(edges[0][appEnd], edges[0][ruleEnd], key, lane, y, role, labels);
+      const app = addApplicationCard(edges[0][appEnd], edges[0][ruleEnd], key, key, lane, y, role, labels);
       connectAccess(app, edges, lane, ruleEnd);
     });
   }
@@ -321,7 +348,7 @@ function layoutGraph(base, opened, expansionData) {
     }
   }
 
-  return { points, links, headings, groupSections, visible };
+  return { points, links, headings, groupSections };
 }
 
 function setPorts(links, property, spacing) {
@@ -390,7 +417,7 @@ function edgePath(link) {
   return sidePath(a, b, side, limit, treeLink ? 12 : 22, 0, targetPort);
 }
 
-function graphView(element, selectNode, selectRelation) {
+function graphView(element, selectNode, selectRelation, nodeControl, toggleBranches) {
   const svg = d3.select(element);
   const defs = svg.append("defs");
   for (const kind of ["rule", "inbound", "outbound", "self"]) {
@@ -406,11 +433,14 @@ function graphView(element, selectNode, selectRelation) {
   const edgeLayer = world.append("g");
   const overviewLayer = world.append("g");
   const nodeLayer = world.append("g");
+  const controlLayer = world.append("g");
   const offsets = new Map();
   let points = [];
   let links = [];
-  let selected = "";
   let selectedKey;
+  let pointIndex = new Map();
+  let sectionControls = [];
+  let branchControls = controlLayer.selectAll(".graph-branch-control");
   let activeDrag = false;
   let fitMode = "default";
   let detailViewport;
@@ -421,7 +451,8 @@ function graphView(element, selectNode, selectRelation) {
   const minScale = .02;
   const zoom = d3.zoom().scaleExtent([minScale, 3])
     .extent(() => [[0, 0], [element.clientWidth, element.clientHeight]])
-    .filter((event) => points.length > 0 && !event.button && (event.type === "wheel" || !event.ctrlKey))
+    .filter((event) => points.length > 0 && !event.button && !event.target.closest(".graph-branch-control")
+      && (event.type === "wheel" || !event.ctrlKey))
     .on("zoom", (event) => {
       world.attr("transform", event.transform);
       document.getElementById("zoom-level").textContent = `${Math.round(event.transform.k * 100)}%`;
@@ -470,23 +501,30 @@ function graphView(element, selectNode, selectRelation) {
     return best;
   }
 
-  function detailPoint(x, y) {
-    return points.find(({ key }) => key === selectedKey) ??
-      nearestPoint(x, y, points.filter(({ node }) => node.id === selected));
-  }
-
   function captureViewport(keepSelection = false) {
     const transform = d3.zoomTransform(element);
     const [x, y] = transform.invert([size.width / 2, size.height / 2]);
-    const point = (keepSelection && detailPoint(x, y)) || nearestPoint(x, y, points);
-    const anchor = point && { key: point.key, id: point.node.id, x: point.x, y: point.y };
+    const point = (keepSelection && pointIndex.get(selectedKey)) || nearestPoint(x, y, points);
+    const anchor = point && { ...point };
     return { transform, size, anchor, fitMode };
   }
 
-  function restoreViewport(snapshot, k = snapshot.transform.k) {
-    const { transform, anchor } = snapshot;
-    const current = anchor && (points.find(({ key }) => key === anchor.key) ??
-      nearestPoint(anchor.x, anchor.y, points.filter(({ node }) => node.id === anchor.id)));
+  function survivingAnchor(point) {
+    for (let ancestor = point; ancestor; ancestor = ancestor.parent) {
+      const current = replacementPoint(ancestor, pointIndex);
+      if (current) return current;
+    }
+  }
+
+  function restoreViewport(snapshot, k = snapshot.transform.k, previousPoints = []) {
+    const { transform } = snapshot;
+    let anchor = snapshot.anchor;
+    let current = survivingAnchor(anchor);
+    if (!current && previousPoints.length) {
+      const [x, y] = transform.invert([snapshot.size.width / 2, snapshot.size.height / 2]);
+      anchor = nearestPoint(x, y, previousPoints.filter((point) => pointIndex.has(point.key)));
+      current = anchor && pointIndex.get(anchor.key);
+    }
     const dx = current ? current.x - anchor.x : 0;
     const dy = current ? current.y - anchor.y : 0;
     const ratio = k / transform.k;
@@ -499,11 +537,9 @@ function graphView(element, selectNode, selectRelation) {
   }
 
   function revealDetail(preferredScale, includeOverview = false) {
-    if (!selected || !size.width || !size.height) return;
+    const point = pointIndex.get(selectedKey);
+    if (!point || !size.width || !size.height) return;
     const transform = d3.zoomTransform(element);
-    const [x, y] = transform.invert([size.width / 2, size.height / 2]);
-    const point = detailPoint(x, y);
-    if (!point) return;
     const path = [point];
     if (point.node.type === "RULE") {
       for (const { edge, a, b } of links) {
@@ -557,35 +593,36 @@ function graphView(element, selectNode, selectRelation) {
       p.y = event.y;
       offsets.set(p.key, { x: p.x - p.layoutX, y: p.y - p.layoutY });
       d3.select(this).attr("transform", `translate(${p.x},${p.y})`);
+      branchControls.filter((control) => control.key === p.key).attr("transform", controlPosition);
       linkSelection.attr("d", edgePath);
     })
     .on("end", () => { if (activeDrag) setTimeout(() => { activeDrag = false; }, 0); });
 
   function highlight() {
-    const active = points.some(({ node }) => node.id === selected) ? selected : "";
-    const related = new Set(points.filter(({ node }) => node.id === active).map(({ key }) => key));
-    const touchesActive = (edge) => active && (edge.source === active || edge.target === active);
-    for (const { edge, a, b } of links) {
-      if (touchesActive(edge)) {
+    const active = pointIndex.has(selectedKey) ? selectedKey : undefined;
+    const related = new Set([active]);
+    const touchesActive = ({ a, b }) => a.key === active || b.key === active;
+    for (const link of links) {
+      if (touchesActive(link)) {
+        const { a, b } = link;
         related.add(a.key);
         related.add(b.key);
       }
     }
-    sectionLayer.selectAll(".group-section").classed("is-highlight", (section) => section.edges.some(touchesActive));
+    sectionLayer.selectAll(".group-section").classed("is-highlight", (section) => section.pointKeys.has(active));
     linkSelection
-      .classed("is-highlight", ({ edge }) => touchesActive(edge))
-      .classed("is-muted", ({ edge }) => active && !touchesActive(edge));
+      .classed("is-highlight", touchesActive)
+      .classed("is-muted", (link) => active && !touchesActive(link));
     nodeLayer.selectAll(".graph-node")
-      .classed("is-selected", (p) => p.node.id === active)
+      .classed("is-selected", (p) => p.key === active)
       .classed("is-muted", (p) => links.length && active && !related.has(p.key))
-      .attr("aria-pressed", (p) => String(p.node.id === active));
+      .attr("aria-pressed", (p) => String(p.key === active));
   }
 
-  function focusDetail(id, key, opening) {
-    selected = id;
+  function focusDetail(key, opening, reveal) {
     selectedKey = key;
     highlight();
-    if (!syncViewport()) revealDetail(d3.zoomTransform(element).k, opening);
+    if (!syncViewport() && reveal) revealDetail(d3.zoomTransform(element).k, opening);
   }
 
   function saveViewport() {
@@ -597,7 +634,6 @@ function graphView(element, selectNode, selectRelation) {
   function closeDetail(restore) {
     const snapshot = detailViewport;
     detailViewport = undefined;
-    selected = "";
     selectedKey = undefined;
     highlight();
     if (!restore || !snapshot) return;
@@ -606,11 +642,24 @@ function graphView(element, selectNode, selectRelation) {
     restoreViewport(snapshot);
   }
 
-  function render(layout, { reset = false, eonid = "" } = {}) {
+  function render(layout, { reset = false, keepScale = false, eonid = "" } = {}) {
     const snapshot = reset ? null : captureViewport(Boolean(detailViewport));
+    const previousPoints = points;
     if (reset) offsets.clear();
+    if (keepScale) {
+      fitMode = null;
+      if (detailViewport) detailViewport.fitMode = null;
+    }
     points = layout.points;
+    pointIndex = new Map(points.map((point) => [point.key, point]));
     links = layout.links;
+    if (!reset) {
+      for (const point of previousPoints) {
+        if (!point.applicationKey || !offsets.has(point.key) || pointIndex.has(point.key)) continue;
+        const replacement = replacementPoint(point, pointIndex);
+        if (replacement && !offsets.has(replacement.key)) offsets.set(replacement.key, offsets.get(point.key));
+      }
+    }
     for (const p of points) {
       p.layoutX = p.x;
       p.layoutY = p.y;
@@ -619,6 +668,11 @@ function graphView(element, selectNode, selectRelation) {
         p.x += offset.x;
         p.y += offset.y;
       }
+    }
+    const savedAnchor = detailViewport?.anchor;
+    if (keepScale && savedAnchor && !pointIndex.has(savedAnchor.key)) {
+      const current = survivingAnchor(savedAnchor);
+      detailViewport.anchor = current && { ...current, x: savedAnchor.x, y: savedAnchor.y };
     }
     const sections = sectionLayer.selectAll(".group-section").data(layout.groupSections, (d) => d.key).join((enter) => {
       const section = enter.append("g").attr("class", "group-section");
@@ -629,13 +683,17 @@ function graphView(element, selectNode, selectRelation) {
     sections.attr("transform", (d) => `translate(${d.x},${d.y})`);
     sections.select("rect").attr("width", (d) => d.width).attr("height", (d) => d.height);
     sections.select("text").attr("x", 12).attr("y", 24).each(function (d) {
-      writeLabel(d3.select(this), d.name, d.width - 24);
+      writeLabel(d3.select(this), d.name, d.width - 54);
     });
 
     headings.selectAll("text").data(layout.headings, (d) => d.key).join("text")
-      .attr("class", (d) => d.branch ? `lane-heading branch-heading ${d.branch}` : "lane-heading")
-      .attr("text-anchor", (d) => d.branch ? "end" : "middle").attr("x", (d) => d.x).attr("y", (d) => d.y)
-      .text((d) => d.name);
+      .attr("class", (d) => d.branch ? `lane-heading branch-heading ${d.branch.key}` : "lane-heading")
+      .attr("text-anchor", (d) => d.branch ? "start" : "middle").attr("x", (d) => d.x).attr("y", (d) => d.y)
+      .text((d) => d.branch?.label ?? d.name);
+    sectionControls = [
+      ...layout.groupSections.map((d) => ({ ...d, x: d.x + d.width - 23, y: d.y + 19 })),
+      ...layout.headings.filter((d) => d.branch).map((d) => ({ ...d, x: d.x + nodeWidth - 29, y: d.y - 4 })),
+    ];
 
     linkSelection = edgeLayer.selectAll("path").data(links.filter((link) => !link.sectionLink), (d) => d.key).join("path")
       .attr("class", (d) => `graph-edge ${edgeStyle(d.edge)}`)
@@ -698,35 +756,94 @@ function graphView(element, selectNode, selectRelation) {
         tag, labels.nameList, p.context].filter(Boolean).join(" · ");
       const kind = ["APPLICATION", "RULE", "FLOW", "GROUP"].includes(p.node.type) ? p.node.type.toLowerCase() : "address";
       const searchFocus = p.node.type === "APPLICATION" && applicationEONID(p.node) === eonid;
-      card.attr("class", `graph-node ${kind}`).attr("data-node-id", p.node.id)
+      card.attr("class", `graph-node ${kind}`).attr("data-node-id", p.node.id).attr("data-node-key", p.key)
         .classed("is-query-focus", searchFocus)
         .attr("aria-label", label).attr("transform", `translate(${p.x},${p.y})`);
       card.select("title").text(label);
       const statusStyle = { active: "active", "pending implementation": "pending", removed: "removed" }[labels.status];
       card.classed("is-unconfirmed", p.label === "Unconfirmed flow");
-      writeLabel(card.select(".node-tag").attr("class", `node-tag ${statusStyle || ""}`), tag);
+      const tagText = card.select(".node-tag").attr("class", `node-tag ${statusStyle || ""}`).attr("textLength", null);
+      writeLabel(tagText, tag);
+      const tagWidth = nodeWidth - 58;
+      if (expandableBranches[p.node.type] && tagText.node().getComputedTextLength() > tagWidth) {
+        tagText.attr("textLength", tagWidth).attr("lengthAdjust", "spacingAndGlyphs");
+      }
       writeLabel(card.select(".node-label"), labels.title);
       writeLabel(card.select(".node-secondary"), labels.sub);
     });
     cards.on("click", (event, p) => {
       event.stopPropagation();
-      if (!activeDrag) selectNode(p.node.id, event.currentTarget, p.key);
+      if (!activeDrag) selectNode(p, event.currentTarget);
     }).on("keydown", (event, p) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        selectNode(p.node.id, event.currentTarget, p.key);
+        selectNode(p, event.currentTarget);
         document.getElementById("detail-heading").focus({ preventScroll: true });
       }
     }).call(drag);
 
+    updateControls();
     highlight();
     if (reset) {
       size = measure();
       fitMode = "default";
       fitGraph();
     } else {
-      restoreViewport(snapshot);
+      restoreViewport(snapshot, snapshot.transform.k, previousPoints);
       syncViewport();
+    }
+  }
+
+  function controlPosition({ point, x, y }) {
+    if (point) {
+      x = point.x + nodeWidth / 2 - 20;
+      y = point.y - nodeHeight / 2 + 17;
+    }
+    return `translate(${x},${y})`;
+  }
+
+  function updateControls() {
+    const controls = [...sectionControls.map(({ key, x, y, owner, branch, name }) => ({
+      key, x, y, owner, branch: branch.key, label: `Collapse ${name}`, expanded: true,
+    }))];
+    for (const point of points) {
+      const control = nodeControl(point);
+      if (control) controls.push({ key: point.key, owner: point, point, ...control });
+    }
+    branchControls = controlLayer.selectAll(".graph-branch-control").data(controls, (d) => d.key)
+      .join((enter) => {
+        const button = enter.append("g").attr("class", "graph-branch-control").attr("role", "button").attr("tabindex", 0);
+        button.append("title");
+        button.append("rect").attr("x", -15).attr("y", -14).attr("width", 30).attr("height", 28).attr("rx", 5);
+        button.append("text").attr("text-anchor", "middle").attr("y", 5);
+        return button;
+      })
+      .attr("transform", controlPosition)
+      .attr("aria-label", (d) => d.label)
+      .attr("aria-expanded", (d) => String(d.expanded))
+      .attr("aria-busy", (d) => d.pending ? "true" : null)
+      .attr("data-owner-key", (d) => d.owner.key)
+      .attr("data-branch", (d) => d.branch ?? "all")
+      .on("mousedown touchstart dblclick", (event) => event.stopPropagation())
+      .on("click", (event, d) => {
+        event.stopPropagation();
+        activateControl(event, d);
+      })
+      .on("keydown", (event, d) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) activateControl(event, d);
+      });
+    branchControls.select("title").text((d) => d.label);
+    branchControls.select("text").text((d) => d.expanded || d.pending ? "−" : "+");
+  }
+
+  function activateControl(event, { owner, branch, point }) {
+    const focused = event.currentTarget === document.activeElement;
+    toggleBranches(owner, branch);
+    if (focused && !point) {
+      branchControls.filter((control) => control.point?.key === owner.key).node()?.focus({ preventScroll: true });
     }
   }
 
@@ -744,6 +861,7 @@ function graphView(element, selectNode, selectRelation) {
 
   return {
     render,
+    updateControls,
     saveViewport,
     focusDetail,
     closeDetail,

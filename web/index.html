@@ -122,8 +122,10 @@
               <button id="zoom-in" type="button" aria-label="Zoom in" title="Zoom in">+</button>
             </div>
             <button id="fit-view" type="button">Fit View</button>
+            <button id="collapse-all" type="button" disabled>Collapse All</button>
             <button id="reset-graph" type="button">Reset Graph</button>
           </div>
+          <p id="graph-action-status" class="graph-action-status" role="status" hidden></p>
           <nav class="paging" id="paging" aria-label="Rule pages" hidden>
             <button type="button" id="previous-page">Previous</button>
             <span id="page-label"></span>
@@ -162,6 +164,7 @@
             <p id="detail-type" class="detail-type"></p>
             <h3 id="detail-heading" tabindex="-1">Node details</h3>
             <p id="detail-id" class="detail-id"></p>
+            <p id="detail-scope" class="detail-id outside-results" hidden></p>
             <button type="button" id="back-details" class="text-button" hidden>← Back to previous details</button>
           </div>
           <button type="button" id="close-details" aria-label="Close details" title="Close details">×</button>

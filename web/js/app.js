@@ -6,7 +6,7 @@ const controls = form.elements;
 const filtersPanel = byId("filters");
 const details = byId("details");
 const detailBody = byId("detail-body");
-const view = graphView(byId("relationship-graph"), showDetails, drillDown);
+const view = graphView(byId("relationship-graph"), showDetails, drillDown, nodeControl, toggleBranches);
 const stackedWorkspace = matchMedia("(max-width: 960px)");
 const pageSize = 16;
 const detailCache = new Map();
@@ -19,12 +19,14 @@ let allRules = [];
 let matchingRules = new Set();
 let page = 0;
 let base = { nodes: [], edges: [] };
-let visibleNodes = new Set();
+let graphLayout;
+let visiblePoints = new Map();
 let expansionState;
 let submitted;
 let searchRequest;
-let detailRequest;
-let selected = "";
+let detailRequest = 0;
+let navigationVersion = 0;
+let selected = null;
 let selectedTrigger = null;
 let detailHistory = [];
 let shownDetail = null;
@@ -211,65 +213,219 @@ function loadPage() {
 
 function resetGraph() {
   closeDetails();
-  for (const { controller } of expansionState?.requests.values() ?? []) controller.abort();
-  expansionState = { opened: new Map(), pending: new Map(), data: new Map(), requests: new Map() };
-  renderGraph(true);
+  expansionState?.controller.abort();
+  expansionState = {
+    controller: new AbortController(),
+    branches: new Map(), data: new Map(), requests: new Map(), detailRequests: new Map(),
+  };
+  showExpansionError();
+  renderGraph({ reset: true });
 }
 
-function renderGraph(reset = false) {
-  const { opened, pending, data } = expansionState;
-  const layout = mode === "overview" && result?.ruleCount
+function renderGraph({ reset = false, collapseAll = false } = {}) {
+  const state = expansionState;
+  const previous = visiblePoints;
+  graphLayout = mode === "overview" && result?.ruleCount
     ? layoutOverview(overview)
-    : layoutGraph(base, opened, data);
-  visibleNodes = layout.visible;
-  for (const state of [opened, pending]) {
-    for (const id of state.keys()) {
-      if (!visibleNodes.has(id)) state.delete(id);
+    : layoutGraph(base, (owner, branch) => state.branches.get(owner)?.get(branch)?.open, state.data);
+  visiblePoints = new Map(graphLayout.points.map((point) => [point.key, point]));
+  for (const key of state.branches.keys()) {
+    if (!visiblePoints.has(key)) state.branches.delete(key);
+  }
+  byId("collapse-all").disabled = !state.branches.size;
+  view.render(graphLayout, { reset, keepScale: collapseAll, eonid: result?.eonid });
+  reconcileDetails(previous, collapseAll);
+
+  // Search only returns access edges. Read the direct relationships to discover
+  // which cards have expandable branches before offering controls.
+  for (const { node } of graphLayout.points) {
+    if (expandableBranches[node.type] && !detailCache.has(node.id) && !state.detailRequests.has(node.id)) {
+      requestNode(state, node.id).catch(() => {});
     }
   }
-  view.render(layout, { reset, eonid: result?.eonid });
 }
 
-function closeDetails(restoreFocus = false) {
-  detailRequest?.abort();
-  detailRequest = null;
+function reconcileDetails(previous, collapseAll) {
+  if (!selected) return;
+  const current = (entry) => {
+    if (entry.key === undefined) return entry;
+    const old = previous.get(entry.key);
+    const point = old && replacementPoint(old, visiblePoints, entry.ruleId);
+    return point && selectionFor(point, entry.ruleId);
+  };
+  const visibleParent = (entry) => {
+    let point = previous.get(entry.key)?.parent;
+    while (point) {
+      const visible = visiblePoints.get(point.key);
+      if (visible) return selectionFor(visible);
+      point = point.parent;
+    }
+  };
+  let target = current(selected);
+  if (collapseAll && selected.key === undefined) {
+    target = undefined;
+    while (detailHistory.length && !target) {
+      const entry = detailHistory.pop();
+      if (entry.key !== undefined) target = current(entry) || visibleParent(entry);
+    }
+  } else if (!target) {
+    target = visibleParent(selected);
+  }
+  detailHistory = detailHistory.map(current).filter(Boolean);
+  if (!target) {
+    closeDetails(true, !collapseAll);
+  } else if (!sameSelection(target, selected)) {
+    navigationVersion++;
+    openDetail(target, false);
+  } else {
+    selected = target;
+    updateBack();
+    if (shownDetail) renderDetail(shownDetail, true);
+  }
+}
+
+function selectionFor(point, ruleId) {
+  return { node: point.node, key: point.key, ruleId };
+}
+
+function sameSelection(a, b) {
+  return a && b && a.node.id === b.node.id && a.key === b.key;
+}
+
+function updateBack() {
+  while (sameSelection(detailHistory.at(-1), selected)) detailHistory.pop();
+  const previous = detailHistory.at(-1);
+  const button = byId("back-details");
+  button.hidden = !previous;
+  if (previous) {
+    const { node } = previous;
+    const labels = nodeLabels(node);
+    const label = node.type === "GROUP" ? labels.sub || labels.title
+      : node.type === "APPLICATION" ? `EONID ${applicationEONID(node)}` : labels.detailTitle || labels.title;
+    button.textContent = `← Back to ${label}`;
+  }
+}
+
+function closeDetails(restoreFocus = false, restoreViewport = restoreFocus) {
+  const selection = selected;
+  detailRequest++;
+  navigationVersion++;
   details.hidden = true;
-  selected = "";
+  selected = null;
   shownDetail = null;
   detailHistory = [];
-  view.closeDetail(restoreFocus);
+  view.closeDetail(restoreViewport);
   if (restoreFocus) {
-    const trigger = selectedTrigger?.isConnected ? selectedTrigger : byId("fit-view");
+    const card = selection?.key !== undefined &&
+      byId("relationship-graph").querySelector(`[data-node-key="${CSS.escape(selection.key)}"]`);
+    const trigger = card || (selectedTrigger?.isConnected ? selectedTrigger : byId("fit-view"));
     trigger.focus({ preventScroll: true });
     if (stackedWorkspace.matches) byId("relationship-graph").scrollIntoView({ block: "nearest" });
   }
   selectedTrigger = null;
 }
 
-function showDetails(id, trigger, key) {
-  detailHistory = [];
+function showDetails(point, trigger) {
   selectedTrigger = trigger;
-  openDetail(id, key);
+  navigate(selectionFor(point));
 }
 
-function followRelation(id) {
-  if (selected === id) return;
-  detailHistory.push(selected);
-  openDetail(id);
+function navigate(target) {
+  navigationVersion++;
+  if (sameSelection(selected, target)) return;
+  const ancestors = [];
+  for (let parent = visiblePoints.get(target.key)?.parent; parent; parent = parent.parent) {
+    ancestors.unshift(selectionFor(parent));
+  }
+  if (selected) {
+    detailHistory.push(selected);
+    const parentIndex = ancestors.findIndex((entry) => sameSelection(entry, selected));
+    if (parentIndex !== -1) detailHistory.push(...ancestors.slice(parentIndex + 1));
+  } else {
+    detailHistory.push(...ancestors);
+  }
+  openDetail(target);
+}
+
+function branchRoot(point) {
+  while (point?.parent) point = point.parent;
+  return point;
+}
+
+function linkedPoint(owner, node, edge) {
+  const connection = owner && graphLayout.links.find(({ edge: link, a, b }) =>
+    link.id === edge.id && (a.key === owner.key || b.key === owner.key));
+  if (connection) return connection.a.key === owner.key ? connection.b : connection.a;
+  if (node.type === "RULE") return visiblePoints.get(node.id);
+  if (node.type !== "APPLICATION") return;
+
+  // Flow endpoint records can use applications already drawn for their Rule.
+  if (owner && (edge.type === sourceFlow || edge.type === flowDestination)) {
+    const rule = branchRoot(owner);
+    const endpoint = graphLayout.links.find(({ edge: access, a, b }) => edge.type === sourceFlow
+      ? access.type === sourceRule && b === rule && a.node.id === node.id
+      : access.type === ruleDestination && a === rule && b.node.id === node.id);
+    if (endpoint) return edge.type === sourceFlow ? endpoint.a : endpoint.b;
+  }
+  const applications = graphLayout.points.filter((point) => point.node.id === node.id);
+  if (applications.length === 1) return applications[0];
+}
+
+async function followRelation(node, edge) {
+  const version = ++navigationVersion;
+  const owner = visiblePoints.get(selected.key);
+  let target = linkedPoint(owner, node, edge);
+  const branch = owner && edge.source === owner.node.id &&
+    expandableBranches[owner.node.type]?.find(({ types }) => types.includes(edge.type));
+  if (branch && !target) {
+    for (let ancestor = owner; ancestor; ancestor = ancestor.parent) {
+      if (ancestor.node.id === node.id) {
+        target = ancestor;
+        break;
+      }
+    }
+    if (!target) {
+      await expandBranches(owner, [branch.key], () => navigationVersion === version);
+      if (navigationVersion !== version) return;
+      target = visiblePoints.get(relatedPointKey(owner, branch.key, node.id));
+      if (!target) return;
+    }
+  }
+  const root = branchRoot(owner);
+  const ruleId = target?.ruleIds?.has(root?.key) ? root.key : undefined;
+  navigate(target ? selectionFor(target, ruleId) : { node });
   byId("detail-heading").focus({ preventScroll: true });
 }
 
-async function openDetail(id, key) {
-  detailRequest?.abort();
-  const request = new AbortController();
-  detailRequest = request;
-  selected = id;
+function requestNode(state, id) {
+  const pending = state.detailRequests.get(id);
+  if (pending) return pending;
+  const request = getJSON("nodes", { id }, state.controller.signal).then((data) => {
+    data.related = new Map(data.relatedNodes.map((node) => [node.id, node]));
+    if (expansionState === state) {
+      detailCache.set(id, data);
+      if (expandableBranches[data.node.type]) view.updateControls();
+    }
+    return data;
+  }).finally(() => state.detailRequests.delete(id));
+  state.detailRequests.set(id, request);
+  return request;
+}
+
+async function openDetail(target, reveal = true) {
+  const request = ++detailRequest;
+  const { node: { id }, key } = target;
+  selected = target;
   shownDetail = null;
   const opening = details.hidden;
   if (opening) view.saveViewport();
   details.hidden = false;
-  view.focusDetail(id, key, opening);
-  byId("back-details").hidden = detailHistory.length === 0;
+  view.focusDetail(key, opening, reveal);
+  updateBack();
+  const scope = byId("detail-scope");
+  scope.hidden = key !== undefined;
+  scope.textContent = target.node.type === "RULE" && matchingRules.has(id)
+    ? "Outside current graph" : "Outside current results";
   details.scrollTop = 0;
   if (opening && stackedWorkspace.matches) details.scrollIntoView({ block: "nearest" });
   const cached = detailCache.get(id);
@@ -283,10 +439,8 @@ async function openDetail(id, key) {
   byId("detail-id").textContent = "";
   detailBody.replaceChildren();
   try {
-    const data = await getJSON("nodes", { id }, request.signal);
+    const data = await requestNode(expansionState, id);
     if (detailRequest !== request) return;
-    data.related = new Map(data.relatedNodes.map((node) => [node.id, node]));
-    detailCache.set(id, data);
     shownDetail = data;
     renderDetail(data);
   } catch (error) {
@@ -332,9 +486,10 @@ function relationshipList(items, { describe, keepTypes = false, label = ({ node 
     const li = element("li");
     const button = element("button", "", "relationship-link");
     button.type = "button";
+    button.dataset.edgeId = edge.id;
     button.append(element("strong", labels.detailTitle || labels.title),
       ...(labels.sub && !labels.detailTitle ? [element("span", labels.sub, "relationship-meta")] : []));
-    button.addEventListener("click", () => followRelation(node.id));
+    button.addEventListener("click", () => followRelation(node, edge));
     li.append(button);
     const note = describe?.(edge);
     if (note) li.append(element("p", note, "relationship-meta"));
@@ -346,16 +501,16 @@ function relationshipList(items, { describe, keepTypes = false, label = ({ node 
   return list;
 }
 
-function expansionButton(id, key, label) {
-  if (!visibleNodes.has(id)) return null;
-  const open = expansionState.opened.get(id)?.has(key) ?? false;
-  const busy = expansionState.pending.get(id)?.has(key) ?? false;
-  const button = element("button", busy ? `Loading ${label}…` : `${open ? "Collapse" : "Expand"} ${label}`, "detail-action");
+function expansionButton(key, label) {
+  const point = visiblePoints.get(selected.key);
+  if (!point || !availableBranches(point).some((branch) => branch.key === key)) return null;
+  const entry = expansionState.branches.get(point.key)?.get(key);
+  const button = element("button", `${entry ? "Collapse" : "Expand"} ${label}`, "detail-action");
   button.type = "button";
   button.dataset.branch = key;
-  button.setAttribute("aria-disabled", String(busy));
-  button.setAttribute("aria-expanded", String(open));
-  button.addEventListener("click", () => toggleExpansion(id, key));
+  button.setAttribute("aria-expanded", String(Boolean(entry?.open)));
+  if (entry && !entry.open) button.setAttribute("aria-busy", "true");
+  button.addEventListener("click", () => toggleBranches(point, key));
   return button;
 }
 
@@ -379,7 +534,7 @@ function ruleDetail(data) {
   const byType = (type) => endpoints(relationships.filter((edge) => edge.type === type), data);
   const sections = ruleBranches.map(({ key, label, types, lane }) => {
     const items = endpoints(relationships.filter((edge) => types.includes(edge.type)), data);
-    const action = items.length && expansionButton(node.id, key, label);
+    const action = items.length && expansionButton(key, label);
     const list = relationshipList(items, {
       keepTypes: lane === 1,
       describe: (edge) => edge.type === candidateFlow ? "Unconfirmed composite flow reference" : "",
@@ -433,7 +588,7 @@ function groupDetail(data) {
     section("Direct Members",
       relationshipList(members, { describe: (edge) => relationLabels[edge.type] }) ||
         element("p", "No direct members are recorded in the loaded graph.", "detail-empty"),
-      members.length && expansionButton(node.id, "members", "direct members"),
+      members.length && expansionButton("members", "direct members"),
       missingAddresses && element("p", "The loaded graph has no direct IP, CIDR, or IP range edges for the recorded addresses.", "detail-note detail-warning")),
     section("Referenced by Rules", ...usage(sourceGroup, "Used as Source Group"),
       ...usage(destinationGroup, "Used as Destination Group")),
@@ -476,7 +631,7 @@ function otherDetail(data) {
       relationshipList(endpoints(history, data)) || element("p", recorded
         ? "The graph has no relationship for the recorded previous Flow ID."
         : "No previous version is recorded.", "detail-empty"),
-      history.length && expansionButton(node.id, "history", "previous flow")));
+      history.length && expansionButton("history", "previous flow")));
   }
   const rest = relationships.filter((edge) => node.type !== "FLOW" || edge.type !== previousFlow || edge.source !== node.id);
   if (rest.length) {
@@ -490,7 +645,7 @@ function otherDetail(data) {
   return body.filter(Boolean);
 }
 
-function renderDetail(data, branch, error) {
+function renderDetail(data, preserve = false) {
   const { node } = data;
   const { title, detailTitle = title, sub } = nodeLabels(node);
   byId("detail-heading").textContent = node.type === "APPLICATION" ? `EONID ${applicationEONID(node)}` : detailTitle;
@@ -498,74 +653,128 @@ function renderDetail(data, branch, error) {
   byId("detail-id").textContent = node.type === "GROUP" ? sub : "";
   const body = node.type === "RULE" ? ruleDetail(data) : node.type === "GROUP" ? groupDetail(data) : otherDetail(data);
   const raw = element("details", "", "detail-section");
-  raw.open = detailBody.querySelector(".detail-json")?.parentElement.open && branch !== undefined;
+  raw.open = preserve && Boolean(detailBody.querySelector(".detail-json")?.parentElement.open);
   raw.append(element("summary", "Full Node Record", "detail-heading"),
     element("pre", JSON.stringify(node, null, 2), "detail-json"));
-  const focused = detailBody.querySelector(":focus")?.dataset.branch;
+  const focused = preserve && detailBody.querySelector(":focus")?.dataset;
   const scroll = details.scrollTop;
   detailBody.replaceChildren(...body, raw);
-  const action = branch && detailBody.querySelector(`[data-branch="${branch}"]`);
-  if (error && action) {
-    const message = element("p", error.message, "detail-note detail-warning");
-    message.setAttribute("role", "alert");
-    action.after(message);
+  if (focused?.branch) {
+    detailBody.querySelector(`[data-branch="${focused.branch}"]`)?.focus({ preventScroll: true });
+  } else if (focused?.edgeId) {
+    detailBody.querySelector(`[data-edge-id="${CSS.escape(focused.edgeId)}"]`)?.focus({ preventScroll: true });
   }
-  if (focused === branch) action?.focus({ preventScroll: true });
   details.scrollTop = scroll;
+}
+
+function availableBranches({ node }) {
+  const branches = expandableBranches[node.type];
+  if (!branches) return [];
+  const edges = detailCache.get(node.id)?.relationships ?? expansionState.data.get(node.id)?.edges;
+  return branches.filter(({ types }) => edges?.some((edge) => edge.source === node.id && types.includes(edge.type)));
+}
+
+function nodeControl(point) {
+  const branches = availableBranches(point);
+  if (!branches.length) return;
+  const entries = expansionState.branches.get(point.key);
+  const expanded = Boolean(entries && [...entries.values()].some(({ open }) => open));
+  const pending = Boolean(entries && [...entries.values()].some(({ open }) => !open));
+  const { title, sub } = nodeLabels(point.node);
+  const name = point.node.type === "GROUP" ? sub || title : title;
+  const label = point.node.type === "RULE" ? `branches for ${name}` : `${branches[0].label} for ${name}`;
+  return { expanded, pending, label: `${expanded || pending ? "Collapse" : "Expand"} ${label}` };
+}
+
+function showExpansionError(message = "") {
+  const status = byId("graph-action-status");
+  status.textContent = message;
+  status.hidden = !message;
 }
 
 function getExpansion(state, id) {
   const existing = state.requests.get(id);
-  if (existing) return existing.done;
-  const controller = new AbortController();
-  const done = getJSON("expand", { nodeId: id }, controller.signal).then(({ nodes, edges }) => {
+  if (existing) return existing;
+  const done = getJSON("expand", { nodeId: id }, state.controller.signal).then(({ nodes, edges }) => {
     const data = {
       nodes: new Map(nodes.map((node) => [node.id, node])),
       edges: edges.filter((edge) => edge.source === id && edge.type !== ruleDestination),
     };
     state.data.set(id, data);
   }).finally(() => state.requests.delete(id));
-  state.requests.set(id, { controller, done });
+  state.requests.set(id, done);
   return done;
 }
 
-async function toggleExpansion(id, key) {
-  const state = expansionState;
-  let opened = state.opened.get(id);
-  if (!opened) state.opened.set(id, opened = new Set());
-  if (opened.delete(key)) {
-    renderGraph();
-    renderDetail(shownDetail, key);
-    return;
-  }
-  let pending = state.pending.get(id);
-  if (!pending) state.pending.set(id, pending = new Set());
-  if (pending.has(key)) return;
-  if (state.data.has(id)) {
-    opened.add(key);
-    renderGraph();
-    renderDetail(shownDetail, key);
-    return;
-  }
+function removeBranch(state, ownerKey, key) {
+  const entries = state.branches.get(ownerKey);
+  entries.delete(key);
+  if (!entries.size) state.branches.delete(ownerKey);
+}
 
-  pending.add(key);
-  renderDetail(shownDetail, key);
+function toggleBranches(point, branch) {
+  const state = expansionState;
+  const entries = state.branches.get(point.key);
+  showExpansionError();
+  if (branch ? entries?.has(branch) : entries?.size) {
+    if (branch) removeBranch(state, point.key, branch);
+    else state.branches.delete(point.key);
+    renderGraph();
+    return;
+  }
+  const keys = availableBranches(point).map(({ key }) => key);
+  if (keys.length) expandBranches(point, branch ? [branch] : keys);
+}
+
+async function expandBranches(point, keys, isCurrent) {
+  const state = expansionState;
+  const { key, node: { id } } = point;
+  let entries = state.branches.get(key);
+  if (!entries) state.branches.set(key, entries = new Map());
+  const additions = new Map();
+  const ready = state.data.has(id) && !state.requests.has(id);
+  for (const branch of keys) {
+    const entry = entries.get(branch);
+    if (entry) {
+      if (entry.isCurrent) entry.isCurrent = isCurrent;
+    } else {
+      const intent = { open: ready, isCurrent };
+      entries.set(branch, intent);
+      additions.set(branch, intent);
+    }
+  }
+  if (additions.size) renderGraph();
+  if (ready) return;
+
   let failure;
   try {
     await getExpansion(state, id);
   } catch (error) {
     failure = error;
   }
-  if (expansionState !== state || state.pending.get(id) !== pending || !visibleNodes.has(id)) return;
-  pending.delete(key);
-  if (!failure) {
-    opened.add(key);
-    renderGraph();
+  if (expansionState !== state || state.branches.get(key) !== entries) return;
+  let changed = false;
+  let reportFailure = false;
+  for (const [branch, intent] of additions) {
+    if (entries.get(branch) !== intent) continue;
+    const current = !intent.isCurrent || intent.isCurrent();
+    if (failure || !current) {
+      removeBranch(state, key, branch);
+      reportFailure ||= Boolean(failure && current);
+    } else {
+      intent.open = true;
+    }
+    changed = true;
   }
-  if (selected === id && shownDetail) renderDetail(shownDetail, key, failure);
+  if (changed) {
+    renderGraph();
+    if (reportFailure) showExpansionError(failure.message);
+  }
 }
 
 byId("back-details").addEventListener("click", () => {
+  if (!detailHistory.length) return;
+  navigationVersion++;
   openDetail(detailHistory.pop());
   byId("detail-heading").focus({ preventScroll: true });
 });
@@ -583,6 +792,13 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !details.hidden) closeDetails(true);
 });
 byId("fit-view").addEventListener("click", () => view.fit());
+byId("collapse-all").addEventListener("click", () => {
+  if (!expansionState.branches.size) return;
+  navigationVersion++;
+  expansionState.branches.clear();
+  showExpansionError();
+  renderGraph({ collapseAll: true });
+});
 byId("reset-graph").addEventListener("click", resetGraph);
 byId("zoom-in").addEventListener("click", () => view.scale(1.25));
 byId("zoom-out").addEventListener("click", () => view.scale(.8));

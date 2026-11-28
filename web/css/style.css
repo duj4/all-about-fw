@@ -235,7 +235,8 @@ label:has(select)::after {
   font-weight: 630;
   font-size: .86rem;
 }
-.graph-tools button:hover, .paging button:hover:not(:disabled), .detail-action:hover:not(:disabled) { background: #edf5fc; }
+.graph-tools button:hover:not(:disabled), .paging button:hover:not(:disabled), .detail-action:hover:not(:disabled) { background: #edf5fc; }
+.graph-action-status { color: #8e521e; font-size: .83rem; }
 .zoom-control {
   display: flex;
   align-items: center;
@@ -298,6 +299,15 @@ label:has(select)::after {
 .node-tag.active { fill: #14624b; }
 .node-tag.pending { fill: #8e521e; }
 .node-tag.removed { fill: #9a3453; }
+.graph-branch-control { cursor: pointer; outline: none; }
+.graph-branch-control rect { fill: #fff; stroke: #a0b3c8; stroke-width: 1.2; }
+.graph-branch-control text { fill: var(--ink); font-size: 18px; font-weight: 650; pointer-events: none; }
+.graph-branch-control:hover rect, .graph-branch-control:focus-visible rect {
+  fill: #eaf4ff;
+  stroke: #236b9f;
+  stroke-width: 2;
+}
+.graph-branch-control[aria-busy="true"] rect { stroke-dasharray: 3 2; }
 
 .details {
   flex: 0 0 clamp(17rem, 24vw, 23rem);
@@ -337,7 +347,7 @@ label:has(select)::after {
 .detail-section + .detail-section, .detail-body > dl + .detail-section { margin-top: .8rem; padding-top: .8rem; border-top: 1px solid var(--line); }
 .detail-section > * + * { margin-top: .45rem; }
 .detail-action { width: 100%; color: var(--accent); border-color: #b3cbde; background: #f4f9fd; }
-.detail-action[aria-disabled="true"] { opacity: .64; cursor: progress; }
+.detail-action[aria-busy="true"] { border-style: dashed; }
 .detail-heading { margin: 0; font-size: .94rem; font-weight: 720; color: var(--ink); }
 .detail-subheading { margin-bottom: 0; font-size: .84rem; font-weight: 680; color: var(--ink); }
 .detail-empty { color: var(--muted); font-size: .86rem; line-height: 1.4; }
