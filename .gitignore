@@ -1,0 +1,16 @@
+# Company data and local configuration. Keep the synthetic fixture tracked.
+filter/
+graph/
+/config/
+/local/
+team-eonids*.txt
+.env
+.env.*
+*.local.*
+/all-about-fw
+!/testdata/graph/
+/testdata/graph/*
+!/testdata/graph/node.json
+!/testdata/graph/edge.json
+!/testdata/graph/audit.json
+testdata/
