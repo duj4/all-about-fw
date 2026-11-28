@@ -695,7 +695,7 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
     if (!snapshot.manual && !anchor) keepGraphInView();
   }
 
-  function render(layout, { reset = false, keepScale = false, anchorKey, eonid = "" } = {}) {
+  function render(layout, { reset = false, keepScale = false, anchorKey, fitDefault = false, eonid = "", matchingPoints } = {}) {
     const snapshot = reset ? null : captureViewport();
     const focus = !detailViewport?.manual && detailViewport?.focus;
     const previousAnchor = focus ? detailAnchor() : undefined;
@@ -812,7 +812,8 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
       const label = [p.node.type === "APPLICATION" && !p.fixed && p.label, labels.title, labels.sub,
         tag, labels.nameList, p.context].filter(Boolean).join(" · ");
       const kind = ["APPLICATION", "RULE", "FLOW", "GROUP"].includes(p.node.type) ? p.node.type.toLowerCase() : "address";
-      const searchFocus = p.node.type === "APPLICATION" && applicationEONID(p.node) === eonid;
+      const searchFocus = matchingPoints?.has(p.key) ||
+        (eonid && p.node.type === "APPLICATION" && applicationEONID(p.node) === eonid);
       card.attr("class", `graph-node ${kind}`).attr("data-node-id", p.node.id).attr("data-node-key", p.key)
         .classed("is-query-focus", searchFocus)
         .attr("aria-label", label).attr("transform", `translate(${p.x},${p.y})`);
@@ -841,9 +842,9 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
 
     updateControls();
     highlight();
-    if (reset) {
+    if (reset) fitMode = "default";
+    if (reset || (fitDefault && !detailViewport && fitMode === "default")) {
       size = measure();
-      fitMode = "default";
       fitGraph();
     } else {
       const anchors = survivingAnchor(previousAnchor, focus?.ruleId);

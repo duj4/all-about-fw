@@ -36,24 +36,28 @@
           <button class="text-button" type="button" id="hide-filters" aria-controls="filters">Hide Filters</button>
         </div>
         <form id="search-form">
+          <p class="search-help">Search by EONID, Rule ID, Flow ID or Group.</p>
           <label class="eonid-control">EONID
-            <input id="eonid" name="eonid" required autocomplete="off" placeholder="Enter EONID">
+            <input id="eonid" name="eonid" autocomplete="off" placeholder="Enter EONID">
           </label>
-          <label>Direction
-            <select name="direction">
-              <option value="all">All directions</option>
-              <option value="inbound">Inbound</option>
-              <option value="outbound">Outbound</option>
-            </select>
-          </label>
+          <div>
+            <label>Direction
+              <select name="direction" aria-describedby="direction-hint" disabled>
+                <option value="all">All directions</option>
+                <option value="inbound">Inbound</option>
+                <option value="outbound">Outbound</option>
+              </select>
+            </label>
+            <p id="direction-hint" class="search-help">Direction requires an EONID.</p>
+          </div>
           <label>Rule status
             <select id="rule-status" name="status"><option value="">Any status</option></select>
           </label>
           <label>Rule ID
-            <input name="ruleId" placeholder="Any rule" autocomplete="off">
+            <input name="ruleId" placeholder="Enter Rule ID" autocomplete="off">
           </label>
           <label>Flow ID
-            <input name="flowId" placeholder="Any flow" autocomplete="off">
+            <input name="flowId" placeholder="Enter Flow ID" autocomplete="off">
           </label>
           <label>Group
             <input name="group" placeholder="Exact ID or name" autocomplete="off">
@@ -64,6 +68,7 @@
               Search
             </button>
             <button class="secondary-button" id="clear-filters" type="button">Clear Filters</button>
+            <p id="search-error" class="search-error" role="alert" hidden></p>
           </div>
         </form>
         <button class="text-button" type="button" id="demo" hidden>Try demo EONID</button>
@@ -78,8 +83,8 @@
           </div>
           <dl class="summary" id="query-summary" aria-label="Query summary" hidden>
             <div><dt>Rules</dt><dd id="rule-count">0</dd></div>
-            <div><dt>Inbound</dt><dd id="inbound-count">0</dd></div>
-            <div><dt>Outbound</dt><dd id="outbound-count">0</dd></div>
+            <div id="inbound-summary"><dt>Inbound</dt><dd id="inbound-count">0</dd></div>
+            <div id="outbound-summary"><dt>Outbound</dt><dd id="outbound-count">0</dd></div>
           </dl>
         </header>
 
@@ -110,8 +115,9 @@
               <rect x="31" y="17" width="14" height="14" rx="3" stroke="currentColor" stroke-width="1.5"/>
               <circle cx="62" cy="24" r="6" stroke="currentColor" stroke-width="1.5"/>
             </svg>
-            <h3 id="message-title">Enter an EONID to begin</h3>
+            <h3 id="message-title">Search the loaded dataset</h3>
             <p id="message-text">Matching rules will appear between their source and destination applications.</p>
+            <div class="entity-actions" id="entity-actions" hidden></div>
           </div>
         </div>
         <div class="canvas-controls" id="canvas-controls" hidden>
@@ -140,7 +146,7 @@
             <span><i class="legend-line access self"></i>Self-reference</span>
           </div>
         </footer>
-        <footer class="legend" id="rule-legend" aria-label="Graph legend">
+        <footer class="legend" id="rule-legend" aria-label="Graph legend" hidden>
           <div class="legend-items">
             <span><i class="legend-node application"></i>Application</span>
             <span><i class="legend-node rule"></i>Rule</span>

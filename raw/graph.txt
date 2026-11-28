@@ -136,6 +136,7 @@ type Graph struct {
 	outgoing     map[string][]*Edge
 	incoming     map[string][]*Edge
 	rulesByEONID map[string][]ruleMatch
+	searchIndex  map[string]map[string][]*Node
 	metadata     Metadata
 }
 
@@ -195,6 +196,9 @@ func LoadGraph(dir string) (*Graph, error) {
 		outgoing:     make(map[string][]*Edge),
 		incoming:     make(map[string][]*Edge),
 		rulesByEONID: make(map[string][]ruleMatch),
+		searchIndex: map[string]map[string][]*Node{
+			rule: {}, flow: {}, group: {},
+		},
 		metadata: Metadata{
 			SchemaVersion: schemaVersion,
 			NodeCount:     len(nodes.Records),
@@ -255,7 +259,7 @@ func LoadGraph(dir string) (*Graph, error) {
 		g.outgoing[e.Source] = append(g.outgoing[e.Source], e)
 		g.incoming[e.Target] = append(g.incoming[e.Target], e)
 	}
-	g.indexRules()
+	g.buildSearchIndexes()
 	auditTimes, err := g.loadAudit(dir)
 	if err != nil {
 		return nil, err
@@ -265,10 +269,11 @@ func LoadGraph(dir string) (*Graph, error) {
 	return g, nil
 }
 
-func (g *Graph) indexRules() {
+func (g *Graph) buildSearchIndexes() {
 	statuses := make(map[string]struct{})
 	for _, id := range sortedKeys(g.nodesByID) {
 		n := g.nodesByID[id]
+		g.indexSearchEntity(n)
 		if n.Type != rule {
 			continue
 		}
@@ -291,6 +296,31 @@ func (g *Graph) indexRules() {
 		}
 	}
 	g.metadata.RuleStatuses = sortedKeys(statuses)
+}
+
+func (g *Graph) indexSearchEntity(n *Node) {
+	index := g.searchIndex[n.Type]
+	if index == nil {
+		return
+	}
+	prefix := strings.ToLower(n.Type) + ":"
+	field := "id"
+	if n.Type == flow {
+		field = "flowid"
+	}
+	aliases := []string{n.ID, strings.TrimPrefix(n.ID, prefix)}
+	var id json.Number
+	if json.Unmarshal(n.Properties[field], &id) == nil && id != "" {
+		aliases = append(aliases, id.String(), prefix+id.String())
+	}
+	if n.Type == group {
+		aliases = append(aliases, stringField(n.Properties, "name", "groupName", "displayName"))
+	}
+	for i, alias := range aliases {
+		if alias != "" && !slices.Contains(aliases[:i], alias) {
+			index[alias] = append(index[alias], n)
+		}
+	}
 }
 
 func (g *Graph) loadAudit(dir string) ([]string, error) {
@@ -382,78 +412,120 @@ type Subgraph struct {
 }
 
 type SearchResult struct {
-	EONID     string  `json:"eonid"`
-	RuleCount int     `json:"ruleCount"`
-	Inbound   int     `json:"inbound"`
-	Outbound  int     `json:"outbound"`
-	Filters   Filters `json:"filters"`
+	EONID             string  `json:"eonid,omitempty"`
+	RuleCount         int     `json:"ruleCount"`
+	Inbound           *int    `json:"inbound,omitempty"`
+	Outbound          *int    `json:"outbound,omitempty"`
+	Filters           Filters `json:"filters"`
+	MatchedReferences []*Edge `json:"matchedReferences,omitempty"`
+	EmptyReason       string  `json:"emptyReason,omitempty"`
+	DetailNodes       []*Node `json:"detailNodes,omitempty"`
 	Subgraph
 }
 
 func (g *Graph) search(eonid string, filters Filters) (SearchResult, bool) {
 	result := SearchResult{EONID: eonid, Filters: filters}
+	if _, found := g.appEONIDs[eonid]; eonid != "" && !found {
+		return result, false
+	}
+	var inboundCount, outboundCount int
+	if eonid != "" {
+		result.Inbound, result.Outbound = &inboundCount, &outboundCount
+	}
+	rules := g.searchIndex[rule][filters.RuleID]
+	flows := g.searchIndex[flow][filters.FlowID]
+	groups := g.searchIndex[group][filters.Group]
+	flowRefs := g.directRuleReferences(flows, ruleFlow, ruleCandidate)
+	groupRefs := g.directRuleReferences(groups, ruleSourceGroup, ruleDestGroup)
+
 	matches := g.rulesByEONID[eonid]
+	if eonid == "" {
+		switch {
+		case filters.RuleID != "":
+			for _, n := range rules {
+				matches = append(matches, ruleMatch{node: n})
+			}
+		case filters.FlowID != "":
+			for id := range flowRefs {
+				matches = append(matches, ruleMatch{node: g.nodesByID[id]})
+			}
+		case filters.Group != "":
+			for id := range groupRefs {
+				matches = append(matches, ruleMatch{node: g.nodesByID[id]})
+			}
+		}
+	}
 	nodes := make(map[string]*Node)
 	edges := make(map[string]*Edge)
 	for _, match := range matches {
+		id := match.node.ID
 		inbound := match.role&destinationRole != 0 && filters.Direction != "outbound"
 		outbound := match.role&sourceRole != 0 && filters.Direction != "inbound"
-		if (!inbound && !outbound) || !g.matchesFilters(match.node, filters) {
+		if (eonid != "" && !inbound && !outbound) ||
+			(filters.Status != "" && match.node.status() != filters.Status) ||
+			(filters.RuleID != "" && !slices.Contains(rules, match.node)) ||
+			(filters.FlowID != "" && len(flowRefs[id]) == 0) ||
+			(filters.Group != "" && len(groupRefs[id]) == 0) {
 			continue
 		}
 		result.RuleCount++
 		if inbound {
-			result.Inbound++
+			inboundCount++
 		}
 		if outbound {
-			result.Outbound++
+			outboundCount++
 		}
-		nodes[match.node.ID] = match.node
-		for _, e := range g.incoming[match.node.ID] {
+		nodes[id] = match.node
+		for _, e := range g.incoming[id] {
 			if e.Type == sourceRule {
 				g.addEdge(nodes, edges, e)
 			}
 		}
-		for _, e := range g.outgoing[match.node.ID] {
+		for _, e := range g.outgoing[id] {
 			if e.Type == ruleDestination {
 				g.addEdge(nodes, edges, e)
 			}
 		}
+		result.MatchedReferences = append(result.MatchedReferences, flowRefs[id]...)
+		result.MatchedReferences = append(result.MatchedReferences, groupRefs[id]...)
 	}
 	result.Subgraph = orderedSubgraph(nodes, edges)
-	_, found := g.appEONIDs[eonid]
-	return result, found
-}
-
-func (g *Graph) matchesFilters(n *Node, f Filters) bool {
-	if f.Status != "" && n.status() != f.Status {
-		return false
-	}
-	if f.RuleID != "" && !matchesID(n, "rule:", "id", f.RuleID) {
-		return false
-	}
-	flowMatches := f.FlowID == ""
-	groupMatches := f.Group == ""
-	for _, e := range g.outgoing[n.ID] {
-		switch e.Type {
-		case ruleFlow, ruleCandidate:
-			flowMatches = flowMatches || matchesID(g.nodesByID[e.Target], "flow:", "flowid", f.FlowID)
-		case ruleSourceGroup, ruleDestGroup:
-			target := g.nodesByID[e.Target]
-			groupMatches = groupMatches || matchesID(target, "group:", "id", f.Group) ||
-				stringField(target.Properties, "name", "groupName", "displayName") == f.Group
+	slices.SortFunc(result.MatchedReferences, func(a, b *Edge) int { return strings.Compare(a.ID, b.ID) })
+	if result.RuleCount == 0 {
+		switch {
+		case (filters.RuleID != "" && len(rules) == 0) ||
+			(filters.FlowID != "" && len(flows) == 0) || (filters.Group != "" && len(groups) == 0):
+			result.EmptyReason = "entity_not_found"
+		case (filters.FlowID != "" && len(flowRefs) == 0) || (filters.Group != "" && len(groupRefs) == 0):
+			result.EmptyReason = "no_direct_rules"
+			if eonid == "" && filters.RuleID == "" && filters.Status == "" {
+				switch {
+				case filters.Group == "":
+					result.DetailNodes = flows
+				case filters.FlowID == "":
+					result.DetailNodes = groups
+				}
+			}
+		default:
+			result.EmptyReason = "no_matching_rules"
 		}
 	}
-	return flowMatches && groupMatches
+	return result, true
 }
 
-func matchesID(node *Node, prefix, field, value string) bool {
-	if node.ID == value || strings.TrimPrefix(node.ID, prefix) == value {
-		return true
+func (g *Graph) directRuleReferences(nodes []*Node, types ...string) map[string][]*Edge {
+	if len(nodes) == 0 {
+		return nil
 	}
-	var id json.Number
-	return json.Unmarshal(node.Properties[field], &id) == nil && id != "" &&
-		(id.String() == value || prefix+id.String() == value)
+	references := make(map[string][]*Edge)
+	for _, n := range nodes {
+		for _, e := range g.incoming[n.ID] {
+			if slices.Contains(types, e.Type) {
+				references[e.Source] = append(references[e.Source], e)
+			}
+		}
+	}
+	return references
 }
 
 func (g *Graph) addEdge(nodes map[string]*Node, edges map[string]*Edge, e *Edge) {

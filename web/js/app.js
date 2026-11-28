@@ -10,6 +10,7 @@ const view = graphView(byId("relationship-graph"), showDetails, drillDown, nodeC
 const stackedWorkspace = matchMedia("(max-width: 960px)");
 const pageSize = 16;
 const detailCache = new Map();
+const primaryFields = ["eonid", "ruleId", "flowId", "group"];
 
 let result = null;
 let overview = null;
@@ -19,6 +20,7 @@ let allRules = [];
 let matchingRules = new Set();
 let page = 0;
 let base = { nodes: [], edges: [] };
+let pageReferences = [];
 let graphLayout;
 let visiblePoints = new Map();
 let expansionState;
@@ -73,41 +75,85 @@ function showMessage(title, text) {
 }
 
 function validEONID(value) {
-  return value !== "" && !/^\p{White_Space}|\p{White_Space}$|\p{Cc}/u.test(value);
+  return value !== "" && !/\p{Cc}/u.test(value);
+}
+
+function trimSearchInput(value) {
+  return value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+}
+
+function syncDirection() {
+  const enabled = trimSearchInput(controls.eonid.value) !== "";
+  if (!enabled) controls.direction.value = "all";
+  controls.direction.disabled = !enabled;
+  byId("direction-hint").hidden = enabled;
+}
+
+function showSearchError(message = "") {
+  const error = byId("search-error");
+  error.textContent = message;
+  error.hidden = !message;
+}
+
+function primaryInputs() {
+  const fields = new URLSearchParams();
+  for (const name of primaryFields) {
+    const value = trimSearchInput(controls[name].value);
+    if (value) fields.set(name, value);
+  }
+  return fields;
+}
+
+function withAuxiliaryFilters(fields) {
+  fields.set("direction", controls.direction.value);
+  if (controls.status.value) fields.set("status", controls.status.value);
+  return fields;
 }
 
 function submitForm() {
-  const fields = new URLSearchParams();
-  for (const [key, value] of new FormData(form)) {
-    if (value.trim() || (key === "eonid" && value)) fields.set(key, value);
-  }
-  if (!validEONID(fields.get("eonid") ?? "")) {
-    controls.eonid.setCustomValidity("Enter an EONID without surrounding whitespace or control characters.");
-    controls.eonid.reportValidity();
+  syncDirection();
+  const fields = primaryInputs();
+  if (!fields.size) {
+    showSearchError("Enter at least one EONID, Rule ID, Flow ID or Group.");
     return;
   }
-  search(fields);
+  if (fields.has("eonid") && !validEONID(fields.get("eonid"))) {
+    showSearchError("Enter an EONID without control characters.");
+    return;
+  }
+  showSearchError();
+  search(withAuxiliaryFilters(fields));
 }
 
-controls.eonid.addEventListener("input", () => controls.eonid.setCustomValidity(""));
+controls.eonid.addEventListener("input", syncDirection);
+for (const name of primaryFields) controls[name].addEventListener("input", () => showSearchError());
 form.addEventListener("submit", (event) => {
   event.preventDefault();
   submitForm();
 });
 for (const name of ["direction", "status"]) {
   controls[name].addEventListener("change", () => {
-    const eonid = controls.eonid.value;
-    if (!validEONID(eonid) || submitted?.get("eonid") !== eonid) return;
-    const fields = new URLSearchParams(submitted);
-    if (controls[name].value) fields.set(name, controls[name].value);
-    else fields.delete(name);
-    search(fields, mode);
+    const draft = primaryInputs();
+    if (!submitted || primaryFields.some((key) => draft.get(key) !== submitted.get(key))) return;
+    search(withAuxiliaryFilters(draft), mode);
   });
 }
 byId("clear-filters").addEventListener("click", () => {
   controls.direction.value = "all";
   for (const name of ["status", "ruleId", "flowId", "group"]) controls[name].value = "";
-  if (validEONID(controls.eonid.value)) submitForm();
+  if (trimSearchInput(controls.eonid.value)) {
+    submitForm();
+    return;
+  }
+  controls.eonid.value = "";
+  syncDirection();
+  showSearchError();
+  searchRequest?.abort();
+  searchRequest = undefined;
+  submitted = undefined;
+  clearResult("overview");
+  byId("query-context").textContent = "";
+  showMessage("Search the loaded dataset", "Matching rules will appear between their source and destination applications.");
 });
 
 function toggleFilters(open) {
@@ -122,25 +168,60 @@ byId("show-filters").addEventListener("click", () => toggleFilters(true));
 function queryContext(eonid, { direction, status, ruleId, flowId, group }) {
   const directionLabel = { inbound: "Inbound", outbound: "Outbound" }[direction];
   return [
-    `EONID ${eonid}`, directionLabel, status,
-    ruleId && `Rule ${ruleId}`, flowId && `Flow ${flowId}`, group && `Group ${group}`,
+    eonid && `EONID ${eonid}`, directionLabel,
+    ruleId && `Rule ${ruleId}`, flowId && `Flow ${flowId}`, group && `Group ${group}`, status,
   ].filter(Boolean).join(" · ");
 }
 
-async function search(fields, preferredMode = "overview") {
+function clearResult(nextMode) {
+  result = null;
+  overview = null;
+  relation = null;
+  allRules = [];
+  mode = nextMode;
+  page = 0;
+  const actions = byId("entity-actions");
+  actions.hidden = true;
+  actions.replaceChildren();
+  loadPage();
+  byId("query-summary").hidden = true;
+}
+
+function showEmptyResult() {
+  if (result.emptyReason === "entity_not_found") {
+    showMessage("Entity not found", "The specified search entity could not be found in the loaded dataset.");
+    return;
+  }
+  const nodes = result.detailNodes ?? [];
+  const message = result.emptyReason === "no_direct_rules"
+    ? "A matching entity has no direct Rule references."
+    : "No rules satisfy all the submitted search criteria.";
+  showMessage("No matching rules in the loaded dataset.", message);
+  if (!nodes.length) return;
+  const actions = byId("entity-actions");
+  for (const node of nodes) {
+    const { title, detailTitle, sub } = nodeLabels(node);
+    const label = node.type === "GROUP" && sub ? `${title} · ${sub}` : detailTitle || title;
+    const button = element("button", `View ${label}`, "secondary-button");
+    button.type = "button";
+    button.addEventListener("click", () => {
+      selectedTrigger = button;
+      navigate({ node });
+    });
+    actions.append(button);
+  }
+  actions.hidden = false;
+  if (nodes.length === 1) actions.firstElementChild.click();
+}
+
+async function search(fields, preferredMode) {
   searchRequest?.abort();
   const request = new AbortController();
   searchRequest = request;
   submitted = fields;
   const eonid = fields.get("eonid");
-  result = null;
-  overview = null;
-  relation = null;
-  allRules = [];
-  mode = fields.has("ruleId") ? "rule" : preferredMode;
-  page = 0;
-  loadPage();
-  byId("query-summary").hidden = true;
+  const specific = fields.has("ruleId") || fields.has("flowId") || fields.has("group");
+  clearResult(eonid ? preferredMode ?? (specific ? "rule" : "overview") : "rule");
   byId("query-context").textContent = queryContext(eonid, Object.fromEntries(fields));
   showMessage("Searching the dataset", "Checking direct source and destination rule relationships.");
   try {
@@ -148,14 +229,15 @@ async function search(fields, preferredMode = "overview") {
     if (searchRequest !== request) return;
     result = found;
     allRules = result.nodes.filter((node) => node.type === "RULE").map((node) => node.id);
-    overview = buildOverview(result);
+    if (result.eonid) overview = buildOverview(result);
     byId("query-context").textContent = queryContext(result.eonid, result.filters);
     byId("rule-count").textContent = result.ruleCount;
-    byId("inbound-count").textContent = result.inbound;
-    byId("outbound-count").textContent = result.outbound;
+    byId("inbound-summary").hidden = byId("outbound-summary").hidden = !result.eonid;
+    byId("inbound-count").textContent = result.inbound ?? "";
+    byId("outbound-count").textContent = result.outbound ?? "";
     byId("query-summary").hidden = false;
     if (result.ruleCount === 0) {
-      showMessage("No matching rules", "This EONID is present in the loaded dataset. Try clearing filters or changing direction.");
+      showEmptyResult();
     } else {
       byId("canvas-message").hidden = true;
       loadPage();
@@ -167,7 +249,7 @@ async function search(fields, preferredMode = "overview") {
 }
 
 function switchView(nextMode) {
-  if (!result?.ruleCount || mode === nextMode) return;
+  if (!result?.ruleCount || mode === nextMode || (nextMode === "overview" && !overview)) return;
   mode = nextMode;
   page = 0;
   loadPage();
@@ -181,6 +263,7 @@ function drillDown(selectedRelation) {
 
 function loadPage() {
   base = { nodes: [], edges: [] };
+  pageReferences = [];
   matchingRules = mode === "rule" && relation ? relation.ruleIds : new Set(allRules);
   const hasResults = Boolean(result?.ruleCount);
   const total = matchingRules.size;
@@ -190,8 +273,10 @@ function loadPage() {
     const visibleIds = new Set(ruleIds);
     edges.forEach((edge) => { visibleIds.add(edge.source); visibleIds.add(edge.target); });
     base = { nodes: result.nodes.filter((node) => visibleIds.has(node.id)), edges };
+    pageReferences = (result.matchedReferences ?? []).filter((edge) => ruleIds.has(edge.source));
   }
   byId("view-bar").hidden = !hasResults;
+  byId("overview-view").hidden = !overview;
   byId("overview-view").setAttribute("aria-pressed", String(mode === "overview"));
   byId("rule-view").setAttribute("aria-pressed", String(mode === "rule"));
   byId("overview-legend").hidden = mode !== "overview" || !hasResults;
@@ -209,6 +294,24 @@ function loadPage() {
   byId("next-page").disabled = (page + 1) * pageSize >= total;
   byId("page-label").textContent = `${page * pageSize + 1}–${Math.min((page + 1) * pageSize, total)} of ${total} rules`;
   resetGraph();
+  if (mode === "rule") openMatchingBranches();
+}
+
+function openMatchingBranches() {
+  const branchesByRule = new Map();
+  for (const edge of pageReferences) {
+    const point = visiblePoints.get(edge.source);
+    if (!point) continue;
+    const branch = ruleBranches.find(({ types }) => types.includes(edge.type));
+    if (!branch) continue;
+    if (!branchesByRule.has(point)) branchesByRule.set(point, new Set());
+    branchesByRule.get(point).add(branch.key);
+  }
+  for (const [point, keys] of branchesByRule) expandBranches(point, keys, { autoOpen: true });
+  if (branchesByRule.size) {
+    byId("collapse-all").disabled = false;
+    view.updateControls();
+  }
 }
 
 function resetGraph() {
@@ -222,7 +325,7 @@ function resetGraph() {
   renderGraph({ reset: true });
 }
 
-function renderGraph({ reset = false, collapseAll = false, anchorKey } = {}) {
+function renderGraph({ reset = false, collapseAll = false, anchorKey, fitDefault = false } = {}) {
   const state = expansionState;
   const previous = visiblePoints;
   graphLayout = mode === "overview" && result?.ruleCount
@@ -233,7 +336,9 @@ function renderGraph({ reset = false, collapseAll = false, anchorKey } = {}) {
     if (!visiblePoints.has(key)) state.branches.delete(key);
   }
   byId("collapse-all").disabled = !state.branches.size;
-  view.render(graphLayout, { reset, keepScale: collapseAll, anchorKey, eonid: result?.eonid });
+  const matchedEdges = new Set(pageReferences.map(({ id }) => id));
+  const matchingPoints = new Set(graphLayout.links.filter(({ edge }) => matchedEdges.has(edge.id)).map(({ b }) => b.key));
+  view.render(graphLayout, { reset, keepScale: collapseAll, anchorKey, fitDefault, eonid: result?.eonid, matchingPoints });
   reconcileDetails(previous, collapseAll);
 
   // Search only returns access edges. Read the direct relationships to discover
@@ -385,7 +490,7 @@ async function followRelation(node, edge) {
       }
     }
     if (!target) {
-      await expandBranches(owner, [branch.key], () => navigationVersion === version);
+      await expandBranches(owner, [branch.key], { isCurrent: () => navigationVersion === version });
       if (navigationVersion !== version) return;
       target = visiblePoints.get(relatedPointKey(owner, branch.key, node.id));
       if (!target) return;
@@ -423,7 +528,7 @@ async function openDetail(target, reveal = true) {
   view.focusDetail(key, target.ruleId, opening, reveal);
   updateBack();
   const scope = byId("detail-scope");
-  scope.hidden = key !== undefined;
+  scope.hidden = key !== undefined || Boolean(result?.detailNodes?.some((node) => node.id === id));
   scope.textContent = target.node.type === "RULE" && matchingRules.has(id)
     ? "Outside current graph" : "Outside current results";
   details.scrollTop = 0;
@@ -762,7 +867,7 @@ function toggleBranches(point, branch) {
   if (keys.length) expandBranches(point, branch ? [branch] : keys);
 }
 
-async function expandBranches(point, keys, isCurrent) {
+async function expandBranches(point, keys, { isCurrent, autoOpen = false } = {}) {
   const state = expansionState;
   const { key, node: { id } } = point;
   let entries = state.branches.get(key);
@@ -779,7 +884,7 @@ async function expandBranches(point, keys, isCurrent) {
       additions.set(branch, intent);
     }
   }
-  if (additions.size) renderGraph({ anchorKey: key });
+  if (additions.size && (!autoOpen || ready)) renderGraph({ anchorKey: key });
   if (ready) return;
 
   let failure;
@@ -803,7 +908,7 @@ async function expandBranches(point, keys, isCurrent) {
     changed = true;
   }
   if (changed) {
-    renderGraph({ anchorKey: key });
+    renderGraph({ anchorKey: key, fitDefault: autoOpen && !failure });
     if (reportFailure) showExpansionError(failure.message);
   }
 }
@@ -840,4 +945,5 @@ byId("zoom-in").addEventListener("click", () => view.scale(1.25));
 byId("zoom-out").addEventListener("click", () => view.scale(.8));
 byId("previous-page").addEventListener("click", () => { page -= 1; loadPage(); });
 byId("next-page").addEventListener("click", () => { page += 1; loadPage(); });
+syncDirection();
 loadMetadata();

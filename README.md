@@ -1,6 +1,6 @@
 # Firewall Visualizer
 
-A local Demo / PoC for the ESP Team. Search a loaded Firewall Graph snapshot by EONID and explore its direct application and rule relationships. The service uses Go's standard library, `net/http`, and `embed`. The browser uses HTML, CSS, Vanilla JavaScript, and a locally bundled D3.js to draw an interactive SVG graph.
+A local Demo / PoC for the ESP Team. Search a loaded Firewall Graph snapshot by EONID, Rule ID, Flow ID, or Group and explore its direct relationships. The service uses Go's standard library, `net/http`, and `embed`. The browser uses HTML, CSS, Vanilla JavaScript, and a locally bundled D3.js to draw an interactive SVG graph.
 
 ## Run with the synthetic fixture
 
@@ -10,7 +10,7 @@ Go 1.22 or newer is required.
 go run . -graph-dir ./fixtures/overview -listen 127.0.0.1:8080
 ```
 
-Open http://127.0.0.1:8080 and select **Try demo EONID** or search for **SYN-HUB**. The fixture has 16 matching rules, including 14 inbound and 3 outbound roles. The self-referencing rule counts once in the total and once per role. Two Rules record different names for SYN-HUB, and an associated Flow records its own names.
+Open http://127.0.0.1:8080 and select **Try demo EONID** or search for **SYN-HUB**. The fixture has 16 matching rules, including 14 inbound and 3 outbound roles. The self-referencing rule counts once in the total and once per role. Two Rules record different names for SYN-HUB, and an associated Flow records its own names. Independent searches include Rule ID **001**, Flow ID **201**, and Group name **Aster Clients**.
 
 ## Startup options
 
@@ -56,7 +56,7 @@ go run . -graph-dir /authorized/path/to/graph
 
 The service loads `node.json` and `edge.json` using schema version `1.0`, with optional `audit.json`. It checks the declared counts, unique IDs, edge endpoints, and recognized relation types. The loader keeps the original Node and Edge records. It uses the Application's string `eonid` for searches and supports older `application:<EONID>` records without that property. Rule and Flow views use the name recorded for the corresponding endpoint, then fall back to a single observed name. Without a clear name, labels use the EONID and indicate when multiple names are available. Application details use the EONID and show the observed names and the recorded name-conflict flag.
 
-The upstream Filter and Graph Materialization stages define the business data scope of the Graph Dataset. Each connected client can search any Application EONID in that dataset. Rule selection follows its direct source and destination edges.
+The upstream Filter and Graph Materialization stages define the business data scope of the Graph Dataset. Each connected client can search the EONIDs, Rules, Flows, and Groups in that dataset. Rule selection and visualization follow the recorded Graph edges.
 
 Keep business data out of source control. Restart the process to load another snapshot.
 
@@ -66,19 +66,27 @@ Keep business data out of source control. Restart the process to load another sn
 | --- | --- |
 | `GET /healthz` | Health check |
 | `GET /api/v1/metadata` | Schema version, counts, supported types, statuses, and available snapshot and audit summary fields |
-| `GET /api/v1/search?eonid=SYN-HUB` | All unique matching Rules, inbound and outbound counts, the selected filters, and the directed application graph |
+| `GET /api/v1/search?ruleId=001` | All unique matching Rules, the selected filters, and the directed application graph |
 | `GET /api/v1/nodes?id=rule:001` | Full node record, direct edges, and display fields for adjacent objects |
 | `GET /api/v1/expand?nodeId=rule:001` | One layer of Rule groups and flows, Group members, or previous Flow for the given node type |
 
-Search accepts `direction=all|inbound|outbound`, `status`, `ruleId`, `flowId`, and `group`. Filters combine with AND. ID filters accept graph node IDs and business IDs in bare or prefixed form. Group also accepts an exact case-sensitive name. The group and flow filters use direct Rule references, including unconfirmed composite Flow candidates. Direction restricts counted roles. A returned Rule still shows its recorded source and destination. A known Application with no matching Rules returns empty arrays. An EONID absent from the loaded snapshot returns HTTP 404.
+Search requires one or more of `eonid`, `ruleId`, `flowId`, and `group`. It also accepts `direction=all|inbound|outbound` and `status`. Supplied conditions combine with AND after trimming surrounding whitespace. ID filters accept graph node IDs and business IDs in bare or prefixed form. Group also accepts an exact case-sensitive name. Flow and Group match direct Rule references. The optional `matchedReferences` array includes the actual matching Flow or Group edges and preserves their types and semantic status. The browser uses these edges to open the corresponding branches through `/api/v1/expand`.
+
+`inbound` and `outbound` are returned for EONID searches. `inbound` or `outbound` direction requires an EONID, and it restricts the counted roles. Each returned Rule shows its recorded source and destination. An EONID absent from the loaded snapshot returns HTTP 404. For a valid query with zero Rules, the search returns HTTP 200 with empty `nodes` and `edges`, plus `emptyReason` (`entity_not_found`, `no_direct_rules`, or `no_matching_rules`). When the only primary criterion is an existing Flow or Group with zero direct Rule references and no status filter, `detailNodes` contains the matching entity records.
+
+Search returns the complete result in deterministic Graph node ID order. The browser uses the full result for Overview and `ruleCount`, and pages the Rule cards locally.
 
 ## Explore the graph
 
 The desktop workspace places **Search & Filters** on the left and opens node details to the right of the graph. Use **Hide Filters** and **Show Filters** to change the available canvas width. The toolbar shows the submitted query and counts while the panel is hidden. Unsubmitted input stays in the form. On narrower screens the panels stack above and below the graph and the page can scroll.
 
-**Overview** is the default for an EONID query. It uses the full filtered result to show directed EONID pairs, with separate links for opposite directions and one link for a self-reference. Link width shows unique Rule count only. Select a link to open exactly those Rules, even if they span multiple pages. Switch views to return to the Overview or select **Show all matching rules** to clear the drill-down. Overview displays the names in the matching Rule records and indicates when they differ. Rules without a unique source and destination EONID can be opened from **Inspect unresolved endpoints**.
+**Overview** is the default for EONID queries with optional Direction and Rule Status filters. It uses the full filtered result to show directed EONID pairs, with separate links for opposite directions and one link for a self-reference. Link width shows unique Rule count only. Select a link to open exactly those Rules, even if they span multiple pages. Switch views to return to the Overview or select **Show all matching rules** to clear the drill-down. Overview displays the names in the matching Rule records and indicates when they differ. Rules without a unique source and destination EONID can be opened from **Inspect unresolved endpoints**. The Overview tab and direction counts are available for queries with a submitted EONID.
 
-**Rule View** opens directly for Rule ID searches and displays source, Rule, and destination lanes. The queried Application is highlighted in both roles when present. Select a card to highlight its edges and open its details. The graph adjusts to show a selected Rule's source and destination columns. Closing details keeps expanded branches and adapts the pre-open zoom to the selected card and its current layout. A manual pan or zoom in the graph carries over when the panel closes. Drag the canvas to pan through dense results. **Fit View** fits the current graph, including any dragged or expanded nodes. **Collapse All** closes all expanded branches while retaining the current results, page, zoom, and base node positions. If the selected card disappears, the details return to its visible Rule. **Reset Graph** restores the current page to its starting layout, clears dragged positions, and closes details. Rule View shows 16 Rules per page. Direction and Rule Status refresh a submitted EONID automatically. Submit text filters with **Search** or Enter. **Clear Filters** keeps the EONID and reruns the query.
+**Rule View** opens directly for Rule, Flow, and Group searches, including combinations with an EONID. It displays source, Rule, and destination lanes. The queried Application is highlighted in both roles when present. Flow and Group searches open the branches that contain the matching entities on the current page and highlight their cards. Group members and Flow history remain available on demand. A standalone Flow or Group with no direct Rule references can be inspected in the detail panel.
+
+Select a card to highlight its edges and open its details. The graph adjusts to show a selected Rule's source and destination columns. Closing details keeps expanded branches and adapts the pre-open zoom to the selected card and its current layout. A manual pan or zoom in the graph carries over when the panel closes. Drag the canvas to pan through dense results. **Fit View** fits the current graph, including any dragged or expanded nodes. **Collapse All** closes all expanded branches while retaining the current results, page, zoom, and base node positions. If the selected card disappears, the details return to its visible Rule. **Reset Graph** collapses branches, clears dragged positions, and closes details for the current page. Rule View shows 16 Rules per page.
+
+Submit text fields with **Search** or Enter. Direction and Rule Status refresh the submitted query when the text fields still match it. Direction requires an EONID. **Clear Filters** reruns a basic EONID query if the EONID field is filled, and returns to the initial canvas when it is empty.
 
 Use **+** on a Rule card to open its available Source Groups, Destination Groups, and Associated Flow. The section controls close each branch independently. Group and Flow cards with expandable relationships use the same controls for direct members and previous versions. The detail buttons show the same expansion state. A relationship link in the detail panel opens the relevant branch when needed and selects the card in that branch. If you collapse the selected card's branch, details move to the nearest visible parent. Use **Back** to return to an earlier detail and its selected card. Links to objects outside the current graph can open details without adding cards to the graph.
 
@@ -93,6 +101,7 @@ Snapshot time is shown only when an explicit, consistent RFC 3339 snapshot/expor
 - `main.go` starts the service and embeds the browser assets.
 - `graph.go` loads, validates, and queries the in-memory graph.
 - `api.go` handles HTTP routes and JSON responses.
+- `search_test.go` covers search validation, results, and direct edge types using fictional records.
 - `web/` holds the English UI and vendored D3.js.
 - `fixtures/overview/` contains fictional EONIDs, applications, rules, flows, and groups, including a documentation-only IP address.
 

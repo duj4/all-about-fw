@@ -52,7 +52,7 @@ func (g *Graph) relatedNodes(id string, edges []*Edge) []nodeSummary {
 	return nodes
 }
 
-func readOnlyAPI(allowed []string, handler apiHandler) http.HandlerFunc {
+func readOnlyAPI(allowed []string, handler apiHandler, allowEmpty ...string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method != http.MethodGet {
@@ -66,7 +66,8 @@ func readOnlyAPI(allowed []string, handler apiHandler) http.HandlerFunc {
 			return
 		}
 		for key, values := range params {
-			if !slices.Contains(allowed, key) || len(values) != 1 || strings.TrimSpace(values[0]) == "" {
+			if !slices.Contains(allowed, key) || len(values) != 1 ||
+				(strings.TrimSpace(values[0]) == "" && !slices.Contains(allowEmpty, key)) {
 				apiError(w, http.StatusBadRequest, "invalid_parameters", "Use supported parameters once each with a non-empty value.")
 				return
 			}
@@ -84,7 +85,8 @@ func routes(g *Graph, web fs.FS) http.Handler {
 		writeJSON(w, http.StatusOK, g.metadata)
 	}))
 	mux.HandleFunc("/api/v1/search", readOnlyAPI(
-		[]string{"eonid", "direction", "status", "ruleId", "flowId", "group"}, g.handleSearch))
+		[]string{"eonid", "direction", "status", "ruleId", "flowId", "group"}, g.handleSearch,
+		"eonid", "status", "ruleId", "flowId", "group"))
 	mux.HandleFunc("/api/v1/nodes", readOnlyAPI([]string{"id"}, func(w http.ResponseWriter, params url.Values) {
 		n := g.requireNode(w, params.Get("id"))
 		if n != nil {
@@ -123,25 +125,34 @@ func routes(g *Graph, web fs.FS) http.Handler {
 }
 
 func (g *Graph) handleSearch(w http.ResponseWriter, params url.Values) {
-	eonid := params.Get("eonid")
-	if !validEONID(eonid) {
-		apiError(w, http.StatusBadRequest, "invalid_eonid", "Enter a non-empty EONID without surrounding whitespace or control characters.")
-		return
-	}
-	direction := params.Get("direction")
-	if direction == "" {
-		direction = "all"
-	}
-	if direction != "all" && direction != "inbound" && direction != "outbound" {
-		apiError(w, http.StatusBadRequest, "invalid_direction", "Direction must be all, inbound, or outbound.")
+	eonid := strings.TrimSpace(params.Get("eonid"))
+	if eonid != "" && !validEONID(eonid) {
+		apiError(w, http.StatusBadRequest, "invalid_eonid", "Enter an EONID without control characters.")
 		return
 	}
 	filters := Filters{
-		Direction: direction,
-		Status:    params.Get("status"),
-		RuleID:    params.Get("ruleId"),
-		FlowID:    params.Get("flowId"),
-		Group:     params.Get("group"),
+		Direction: strings.TrimSpace(params.Get("direction")),
+		Status:    strings.TrimSpace(params.Get("status")),
+		RuleID:    strings.TrimSpace(params.Get("ruleId")),
+		FlowID:    strings.TrimSpace(params.Get("flowId")),
+		Group:     strings.TrimSpace(params.Get("group")),
+	}
+	if eonid == "" && filters.RuleID == "" && filters.FlowID == "" && filters.Group == "" {
+		apiError(w, http.StatusBadRequest, "missing_search_entity", "Enter at least one EONID, Rule ID, Flow ID or Group.")
+		return
+	}
+	switch filters.Direction {
+	case "":
+		filters.Direction = "all"
+	case "all":
+	case "inbound", "outbound":
+		if eonid == "" {
+			apiError(w, http.StatusBadRequest, "direction_requires_eonid", "Direction requires an EONID.")
+			return
+		}
+	default:
+		apiError(w, http.StatusBadRequest, "invalid_direction", "Direction must be all, inbound, or outbound.")
+		return
 	}
 	result, found := g.search(eonid, filters)
 	if !found {
