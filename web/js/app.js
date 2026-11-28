@@ -222,7 +222,7 @@ function resetGraph() {
   renderGraph({ reset: true });
 }
 
-function renderGraph({ reset = false, collapseAll = false } = {}) {
+function renderGraph({ reset = false, collapseAll = false, anchorKey } = {}) {
   const state = expansionState;
   const previous = visiblePoints;
   graphLayout = mode === "overview" && result?.ruleCount
@@ -233,7 +233,7 @@ function renderGraph({ reset = false, collapseAll = false } = {}) {
     if (!visiblePoints.has(key)) state.branches.delete(key);
   }
   byId("collapse-all").disabled = !state.branches.size;
-  view.render(graphLayout, { reset, keepScale: collapseAll, eonid: result?.eonid });
+  view.render(graphLayout, { reset, keepScale: collapseAll, anchorKey, eonid: result?.eonid });
   reconcileDetails(previous, collapseAll);
 
   // Search only returns access edges. Read the direct relationships to discover
@@ -420,7 +420,7 @@ async function openDetail(target, reveal = true) {
   const opening = details.hidden;
   if (opening) view.saveViewport();
   details.hidden = false;
-  view.focusDetail(key, opening, reveal);
+  view.focusDetail(key, target.ruleId, opening, reveal);
   updateBack();
   const scope = byId("detail-scope");
   scope.hidden = key !== undefined;
@@ -464,8 +464,12 @@ function section(title, ...contents) {
 function fields(entries, showMissing = false) {
   const list = element("dl", "", "detail-fields");
   for (const [label, value] of entries) {
-    const text = firstText(value);
-    if (text || showMissing) list.append(element("dt", label), element("dd", text || "—"));
+    const content = value instanceof Node ? value : firstText(value);
+    if (content || showMissing) {
+      const entry = element("dd");
+      entry.append(content || "—");
+      list.append(element("dt", label), entry);
+    }
   }
   return list.childElementCount ? list : null;
 }
@@ -474,7 +478,17 @@ function endpoints(edges, data) {
   return edges.map((edge) => ({ edge, node: data.related.get(edge.source === data.node.id ? edge.target : edge.source) }));
 }
 
-function relationshipList(items, { describe, keepTypes = false, label = ({ node }) => nodeLabels(node) } = {}) {
+function relationshipButton(node, edge, labels) {
+  const button = element("button", "", "relationship-link");
+  button.type = "button";
+  button.dataset.edgeId = edge.id;
+  button.append(element("strong", labels.detailTitle || labels.title),
+    ...(labels.sub && !labels.detailTitle ? [element("span", labels.sub, "relationship-meta")] : []));
+  button.addEventListener("click", () => followRelation(node, edge));
+  return button;
+}
+
+function relationshipList(items, { describe, keepTypes = false } = {}) {
   if (!items.length) return null;
   const list = element("ul", "", "detail-relationships");
   const seen = new Set();
@@ -482,15 +496,8 @@ function relationshipList(items, { describe, keepTypes = false, label = ({ node 
     const key = JSON.stringify([node.id, keepTypes && edge.type]);
     if (seen.has(key)) continue;
     seen.add(key);
-    const labels = label({ edge, node });
     const li = element("li");
-    const button = element("button", "", "relationship-link");
-    button.type = "button";
-    button.dataset.edgeId = edge.id;
-    button.append(element("strong", labels.detailTitle || labels.title),
-      ...(labels.sub && !labels.detailTitle ? [element("span", labels.sub, "relationship-meta")] : []));
-    button.addEventListener("click", () => followRelation(node, edge));
-    li.append(button);
+    li.append(relationshipButton(node, edge, nodeLabels(node)));
     const note = describe?.(edge);
     if (note) li.append(element("p", note, "relationship-meta"));
     if (node.type === "RULE" && !matchingRules.has(node.id)) {
@@ -499,6 +506,29 @@ function relationshipList(items, { describe, keepTypes = false, label = ({ node 
     list.append(li);
   }
   return list;
+}
+
+function endpointFields(data, role, type) {
+  const { node, relationships } = data;
+  const props = node.properties ?? {};
+  const name = endpointName(node, role);
+  const eonid = firstText(props[`${role}Eonid`], props[`${role}EONID`]);
+  const apps = new Map(endpoints(relationships.filter((edge) => edge.type === type), data)
+    .map((item) => [item.node.id, item]));
+  const entries = [];
+  const add = (application, id) => {
+    const pair = [["Application", application], ["EONID", id]];
+    entries.push(...(node.type === "FLOW" ? pair.reverse() : pair));
+  };
+  if (!apps.size || (eonid && ![...apps.values()].some(({ node: app }) => applicationEONID(app) === eonid))) {
+    add(name, eonid);
+  }
+  for (const { node: app, edge } of apps.values()) {
+    const appEonid = applicationEONID(app);
+    const labels = !eonid || eonid === appEonid ? endpointLabel(app, node, role) : applicationLabel(app);
+    add(relationshipButton(app, edge, { title: labels.title }), appEonid);
+  }
+  return entries;
 }
 
 function expansionButton(key, label) {
@@ -523,16 +553,7 @@ function ruleDetail(data) {
     active: "Applied in this snapshot. Live connectivity is unverified.",
     "pending implementation": "Awaiting implementation at export.",
   }[labels.status];
-  const business = fields([
-    ["Ticket ID", props.ticketId], ["Rule type", props.type],
-    ["Business justification", firstText(props.businessJustifications, props.businessJustification)],
-    ...[
-      ["Environment", props.environment], ["Requestor", firstText(props.requestor, props.requester)],
-      ["Source security zone", props.sourceSecurityZone], ["Destination security zone", props.destinationSecurityZone],
-    ].filter(([, value]) => firstText(value)),
-  ], true);
-  const byType = (type) => endpoints(relationships.filter((edge) => edge.type === type), data);
-  const sections = ruleBranches.map(({ key, label, types, lane }) => {
+  const [source, destination, associatedFlow] = ruleBranches.map(({ key, label, types, lane }) => {
     const items = endpoints(relationships.filter((edge) => types.includes(edge.type)), data);
     const action = items.length && expansionButton(key, label);
     const list = relationshipList(items, {
@@ -543,20 +564,22 @@ function ruleDetail(data) {
       return section(label, list || element("p", "No flow reference is recorded.", "detail-empty"), action);
     }
     const source = lane === 0;
-    const apps = relationshipList(byType(source ? sourceRule : ruleDestination), {
-      label: ({ node: app }) => endpointLabel(app, node, source ? "source" : "destination"),
-    });
     return section(source ? "Source" : "Destination",
-      apps || element("p", "No application is recorded.", "detail-empty"),
+      fields(endpointFields(data, source ? "source" : "destination", source ? sourceRule : ruleDestination), true),
       element("h5", label, "detail-subheading"),
       list || element("p", "No groups are recorded.", "detail-empty"), action);
   });
   return [
-    section("Rule Information", fields([["Rule ID", labels.title.slice(5)], ["Status", status],
-      ["Service / Port", ruleServices(props)]], true),
-    statusNote && element("p", statusNote, "detail-note")),
-    ...sections,
-    section("Additional Information", business),
+    section("Common Information", fields([
+      ["Rule ID", props.id], ["Status", status],
+      ["Requestor", props.requestor], ["Contact Group", props.contactGroup],
+    ], true), statusNote && element("p", statusNote, "detail-note")),
+    source, destination,
+    section("Service", fields([
+      ["Service / Port", ruleServices(props)], ["Expiry", props.expiryDate],
+      ["Business Justification", props.businessJustifications],
+    ], true)),
+    associatedFlow,
   ];
 }
 
@@ -583,7 +606,7 @@ function groupDetail(data) {
       ["Group ID", firstText(props.id, node.id.replace(/^group:/, ""))], ["EONID", props.eonid],
       ["Environment", props.environment], ["Region", props.region], ["Domain", firstText(props.userInputDomain, props.domain)],
       ["Zone", firstText(props.userInputZone, props.zone)], ["Status", props.status], ["Type", props.type],
-      ["Deleted", deletedValue(props.isDeleted)], ["Ticket ID", props.ticketId],
+      ["Deleted", deletedValue(props.isDeleted)],
     ], true)),
     section("Direct Members",
       relationshipList(members, { describe: (edge) => relationLabels[edge.type] }) ||
@@ -593,6 +616,46 @@ function groupDetail(data) {
     section("Referenced by Rules", ...usage(sourceGroup, "Used as Source Group"),
       ...usage(destinationGroup, "Used as Destination Group")),
     ...(recorded ? [section("Recorded Addresses", recorded)] : []),
+  ];
+}
+
+function flowDetail(data) {
+  const { node, relationships } = data;
+  const props = node.properties ?? {};
+  const history = relationships.filter((edge) => edge.type === previousFlow && edge.source === node.id);
+  const later = relationships.filter((edge) => edge.type === previousFlow && edge.target === node.id);
+  const recorded = firstText(props.oldFlowid, props.previousFlowId);
+  const rules = relationships.filter((edge) => edge.target === node.id &&
+    (edge.type === flowReference || edge.type === candidateFlow));
+  const endpoint = (title, role, type) => section(title, fields([
+    ...endpointFields(data, role, type),
+    ["Component Type", props[`${role}Component`]], ["Domain", props[`${role}PlantDomain`]],
+    ["Security Zone", props[`${role}SecurityZone`]], ["Subnet Boundary", props[`${role}SubnetBoundary`]],
+  ], true));
+  return [
+    section("Common Information", fields([
+      ["Flow ID", props.flowid],
+      ["SecDesign Ticket/Case ID", props.secarch_case_id],
+      ["SecDesign Reviewer", props.assignedSecdesignReviewer], ["Status", props.status],
+    ], true)),
+    endpoint("Source", "source", sourceFlow), endpoint("Destination", "destination", flowDestination),
+    section("Application Flow", fields([
+      ["Service / Port", flowServices(props)], ["Expiry", props.expiryDate],
+      ["Business Justification", props.businessJustification],
+    ], true)),
+    section("Flow History",
+      fields([["Previous Flow ID", recorded]]),
+      relationshipList(endpoints(history, data), { describe: () => "Previous Flow" }) ||
+        element("p", recorded
+          ? "The graph has no relationship for the recorded previous Flow ID."
+          : "No previous version is recorded.", "detail-empty"),
+      history.length && expansionButton("history", "previous flow"),
+      later.length && element("h5", "Later versions", "detail-subheading"),
+      relationshipList(endpoints(later, data))),
+    section("Referenced by Rules", relationshipList(endpoints(rules, data), {
+      describe: (edge) => edge.type === candidateFlow ? relationLabels[edge.type] : "",
+      keepTypes: true,
+    }) || element("p", "No direct Rule references are recorded.", "detail-empty")),
   ];
 }
 
@@ -608,38 +671,10 @@ function otherDetail(data) {
       ["Name conflicts", props.nameConflicts]]));
     if (contextual?.size) body.push(section("Names in matching rules", element("p", [...contextual].sort().join("\n"), "detail-names")));
   }
-  if (node.type === "FLOW") {
-    const history = relationships.filter((edge) => edge.source === node.id && edge.type === previousFlow);
-    const recorded = firstText(props.oldFlowid, props.previousFlowId);
-    body.push(section("Flow Information", fields([
-      ["Service / Port", nodeLabels(node).sub], ["Status", props.status], ["Ticket ID", props.ticketId],
-      ["Previous Flow ID", recorded], ["Business justification", props.businessJustification],
-    ])));
-    for (const [role, type, title] of [["source", sourceFlow, "Source"], ["destination", flowDestination, "Destination"]]) {
-      const apps = endpoints(relationships.filter((edge) => edge.type === type), data);
-      const recordedEONID = firstText(props[`${role}Eonid`], props[`${role}EONID`]);
-      const eonids = [...new Set(apps.map(({ node: app }) => applicationEONID(app)))];
-      const eonid = recordedEONID || eonids.join(", ");
-      const names = new Set(apps.filter(({ node: app }) => applicationEONID(app) === eonid)
-        .flatMap(({ node: app }) => applicationNames(app.properties ?? {})));
-      const fallbackName = names.size > 1 ? "Multiple names" : names.values().next().value;
-      body.push(section(title, fields([["EONID", eonid],
-        ["Application name", endpointName(node, role) || fallbackName],
-        ["Security zone", props[`${role}SecurityZone`]]], true)));
-    }
-    body.push(section("Flow History",
-      relationshipList(endpoints(history, data)) || element("p", recorded
-        ? "The graph has no relationship for the recorded previous Flow ID."
-        : "No previous version is recorded.", "detail-empty"),
-      history.length && expansionButton("history", "previous flow")));
-  }
-  const rest = relationships.filter((edge) => node.type !== "FLOW" || edge.type !== previousFlow || edge.source !== node.id);
-  if (rest.length) {
-    body.push(section("Direct Relationships", relationshipList(endpoints(rest, data), {
+  if (relationships.length) {
+    body.push(section("Direct Relationships", relationshipList(endpoints(relationships, data), {
       describe: (edge) => relationLabels[edge.type],
       keepTypes: true,
-      label: ({ edge, node: related }) => node.type === "FLOW" && related.type === "APPLICATION"
-        ? endpointLabel(related, node, edge.type === sourceFlow ? "source" : "destination") : nodeLabels(related),
     })));
   }
   return body.filter(Boolean);
@@ -651,7 +686,8 @@ function renderDetail(data, preserve = false) {
   byId("detail-heading").textContent = node.type === "APPLICATION" ? `EONID ${applicationEONID(node)}` : detailTitle;
   byId("detail-type").textContent = typeLabels[node.type];
   byId("detail-id").textContent = node.type === "GROUP" ? sub : "";
-  const body = node.type === "RULE" ? ruleDetail(data) : node.type === "GROUP" ? groupDetail(data) : otherDetail(data);
+  const renderers = { RULE: ruleDetail, GROUP: groupDetail, FLOW: flowDetail };
+  const body = (renderers[node.type] || otherDetail)(data);
   const raw = element("details", "", "detail-section");
   raw.open = preserve && Boolean(detailBody.querySelector(".detail-json")?.parentElement.open);
   raw.append(element("summary", "Full Node Record", "detail-heading"),
@@ -719,7 +755,7 @@ function toggleBranches(point, branch) {
   if (branch ? entries?.has(branch) : entries?.size) {
     if (branch) removeBranch(state, point.key, branch);
     else state.branches.delete(point.key);
-    renderGraph();
+    renderGraph({ anchorKey: point.key });
     return;
   }
   const keys = availableBranches(point).map(({ key }) => key);
@@ -743,7 +779,7 @@ async function expandBranches(point, keys, isCurrent) {
       additions.set(branch, intent);
     }
   }
-  if (additions.size) renderGraph();
+  if (additions.size) renderGraph({ anchorKey: key });
   if (ready) return;
 
   let failure;
@@ -767,7 +803,7 @@ async function expandBranches(point, keys, isCurrent) {
     changed = true;
   }
   if (changed) {
-    renderGraph();
+    renderGraph({ anchorKey: key });
     if (reportFailure) showExpansionError(failure.message);
   }
 }

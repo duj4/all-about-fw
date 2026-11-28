@@ -21,6 +21,7 @@ const expandableBranches = {
   FLOW: [{ key: "history", label: "previous flow", types: [previousFlow] }],
 };
 const graphLayoutWidth = 960;
+const applicationLaneInset = 156;
 const nodeWidth = 212;
 const nodeHeight = 76;
 const nodeGap = 100;
@@ -85,8 +86,7 @@ function applicationEONID(node) {
 }
 
 function endpointName(record, role) {
-  const name = record.properties?.[`${role}ApplicationName`];
-  return typeof name === "string" ? name.trim() : "";
+  return firstText(record.properties?.[`${role}ApplicationName`]).trim();
 }
 
 function applicationLabel(node, names = applicationNames(node.properties ?? {})) {
@@ -108,6 +108,10 @@ function ruleServices(props) {
   return firstText(props.services) || [service, [protocol, port].filter(Boolean).join(" ")].filter(Boolean).join(" · ");
 }
 
+function flowServices(props) {
+  return firstText(props.servicesAndPorts, props.service, props.name, props.protocol);
+}
+
 function nodeLabels(node) {
   const props = node.properties ?? {};
   const id = node.id.slice(node.id.indexOf(":") + 1);
@@ -124,12 +128,8 @@ function nodeLabels(node) {
       const name = firstText(props.name, props.groupName, props.displayName);
       return { title: name || label, sub: name ? label : "", tag: "GROUP" };
     }
-    case "FLOW": {
-      const ports = firstText(props.servicesAndPorts);
-      const service = firstText(props.service);
-      const sub = Array.from(new Set([service, ports].filter(Boolean))).join(" · ");
-      return { title: `Flow ${firstText(props.flowid, id)}`, sub: sub || firstText(props.name, props.protocol), tag: "FLOW" };
-    }
+    case "FLOW":
+      return { title: `Flow ${firstText(props.flowid, id)}`, sub: flowServices(props), tag: "FLOW" };
     case "IP":
       return { title: firstText(props.address, id), sub: "", tag: "IP" };
     case "CIDR":
@@ -158,7 +158,7 @@ function replacementPoint(point, currentPoints, ruleId) {
 }
 
 function layoutGraph(base, opened, expansionData) {
-  const lanes = [156, graphLayoutWidth / 2, graphLayoutWidth - 156];
+  const lanes = [applicationLaneInset, graphLayoutWidth / 2, graphLayoutWidth - applicationLaneInset];
   const nodes = new Map(base.nodes.map((node) => [node.id, node]));
   const points = [];
   const links = [];
@@ -444,8 +444,7 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
   let activeDrag = false;
   let fitMode = "default";
   let detailViewport;
-  let detailScale;
-  let lastScale = 1;
+  let programmaticZoom = false;
   let linkSelection = edgeLayer.selectAll("path");
 
   const minScale = .02;
@@ -456,11 +455,7 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
     .on("zoom", (event) => {
       world.attr("transform", event.transform);
       document.getElementById("zoom-level").textContent = `${Math.round(event.transform.k * 100)}%`;
-      if (event.sourceEvent) {
-        fitMode = null;
-        if (detailViewport && event.transform.k !== lastScale) detailScale = event.transform.k;
-      }
-      lastScale = event.transform.k;
+      if (event.sourceEvent && !programmaticZoom) recordManualView();
     });
   svg.call(zoom).on("dblclick.zoom", null);
 
@@ -468,7 +463,20 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
   let size = measure();
 
   function transformTo(x, y, k) {
-    svg.call(zoom.transform, d3.zoomIdentity.translate(x, y).scale(k));
+    const before = d3.zoomTransform(element);
+    if (before.x === x && before.y === y && before.k === k) return;
+    // A synchronous zoom transform can share an in-progress D3 gesture's source event.
+    programmaticZoom = true;
+    try {
+      svg.call(zoom.transform, d3.zoomIdentity.translate(x, y).scale(k));
+    } finally {
+      programmaticZoom = false;
+    }
+  }
+
+  function recordManualView() {
+    fitMode = null;
+    if (detailViewport) detailViewport.manual = true;
   }
 
   function fitScale(bounds) {
@@ -485,14 +493,25 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
     const k = fitScale(bounds);
     transformTo((size.width - bounds.width * k) / 2 - bounds.x * k,
       Math.max(16, (size.height - bounds.height * k) / 2) - bounds.y * k, k);
-    if (detailViewport) detailScale = k;
   }
 
-  function nearestPoint(x, y, candidates) {
+  function onCanvas(point, transform) {
+    if (!point) return false;
+    const halfWidth = nodeWidth * transform.k / 2;
+    const halfHeight = nodeHeight * transform.k / 2;
+    const x = transform.applyX(point.x);
+    const y = transform.applyY(point.y);
+    return x >= -halfWidth && x <= size.width + halfWidth && y >= -halfHeight && y <= size.height + halfHeight;
+  }
+
+  function nearestVisiblePoint(transform) {
     let best;
     let distance = Infinity;
-    for (const point of candidates) {
-      const next = (point.x - x) ** 2 + (point.y - y) ** 2;
+    for (const point of points) {
+      if (!onCanvas(point, transform)) continue;
+      const x = transform.applyX(point.x);
+      const y = transform.applyY(point.y);
+      const next = (x - size.width / 2) ** 2 + (y - size.height / 2) ** 2;
       if (next < distance) {
         best = point;
         distance = next;
@@ -501,43 +520,44 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
     return best;
   }
 
-  function captureViewport(keepSelection = false) {
-    const transform = d3.zoomTransform(element);
-    const [x, y] = transform.invert([size.width / 2, size.height / 2]);
-    const point = (keepSelection && pointIndex.get(selectedKey)) || nearestPoint(x, y, points);
-    const anchor = point && { ...point };
-    return { transform, size, anchor, fitMode };
+  function captureViewport() {
+    return { transform: d3.zoomTransform(element), size };
   }
 
-  function survivingAnchor(point) {
+  function survivingAnchor(point, ruleId) {
+    // Compare the same instance on both layouts, including when the selected child disappears.
     for (let ancestor = point; ancestor; ancestor = ancestor.parent) {
-      const current = replacementPoint(ancestor, pointIndex);
-      if (current) return current;
+      const current = replacementPoint(ancestor, pointIndex, ruleId);
+      if (current) return [ancestor, current];
     }
+    return [];
   }
 
-  function restoreViewport(snapshot, k = snapshot.transform.k, previousPoints = []) {
-    const { transform } = snapshot;
-    let anchor = snapshot.anchor;
-    let current = survivingAnchor(anchor);
-    if (!current && previousPoints.length) {
-      const [x, y] = transform.invert([snapshot.size.width / 2, snapshot.size.height / 2]);
-      anchor = nearestPoint(x, y, previousPoints.filter((point) => pointIndex.has(point.key)));
-      current = anchor && pointIndex.get(anchor.key);
-    }
+  function restoreViewport({ transform, size: before }, k, [anchor, current] = []) {
     const dx = current ? current.x - anchor.x : 0;
     const dy = current ? current.y - anchor.y : 0;
     const ratio = k / transform.k;
-    transformTo(size.width / 2 + (transform.x - snapshot.size.width / 2) * ratio - dx * k,
-      size.height / 2 + (transform.y - snapshot.size.height / 2) * ratio - dy * k, k);
+    transformTo(size.width / 2 + (transform.x - before.width / 2) * ratio - dx * k,
+      size.height / 2 + (transform.y - before.height / 2) * ratio - dy * k, k);
   }
 
-  function keepVisible(translation, low, high, length, padding, k) {
-    return Math.max(padding - low * k, Math.min(translation, length - padding - high * k));
+  function detailAnchor() {
+    const focus = detailViewport?.focus;
+    return focus && survivingAnchor(focus.point, focus.ruleId)[1];
   }
 
-  function revealDetail(preferredScale, includeOverview = false) {
-    const point = pointIndex.get(selectedKey);
+  function keepVisible(translation, center, halfCard, low, high, length, padding, k) {
+    const pathPadding = Math.min(padding, Math.max(0, (length - (high - low) * k) / 2));
+    const start = pathPadding - low * k;
+    const end = length - pathPadding - high * k;
+    if (start <= end) return Math.max(start, Math.min(translation, end));
+    const position = Math.max(end, Math.min(translation, start));
+    const first = padding - (center - halfCard) * k;
+    const last = length - padding - (center + halfCard) * k;
+    return first <= last ? Math.max(first, Math.min(position, last)) : length / 2 - center * k;
+  }
+
+  function revealDetail(point, preferredScale, { includeOverview = false, keepScale = false } = {}) {
     if (!point || !size.width || !size.height) return;
     const transform = d3.zoomTransform(element);
     const path = [point];
@@ -553,11 +573,26 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
     const top = d3.min(path, ({ y }) => y) - nodeHeight / 2;
     const bottom = d3.max(path, ({ y }) => y) + nodeHeight / 2;
     const padding = Math.min(18, size.width / 10, size.height / 10);
-    const k = Math.max(minScale, Math.min(preferredScale, (size.width - 2 * padding) / (right - left),
-      (size.height - 2 * padding) / (bottom - top)));
+    const widthScale = (size.width - 2 * padding) / (right - left);
+    const heightScale = (size.height - 2 * padding) / (bottom - top);
+    const cardScale = Math.min((size.width - 2 * padding) / nodeWidth, (size.height - 2 * padding) / nodeHeight);
+    const laneScale = (size.width - 2 * padding) / (graphLayoutWidth - 2 * applicationLaneInset + nodeWidth);
+    // Keep the active card readable when remote or dragged endpoints cannot fit together.
+    const k = keepScale ? preferredScale : Math.max(minScale, Math.min(preferredScale, cardScale,
+      Math.max(Math.min(preferredScale, laneScale) * .7, Math.min(widthScale, heightScale))));
     // Keep the selected card near its current screen position when the path needs a new scale.
-    transformTo(keepVisible(transform.applyX(point.x) - point.x * k, left, right, size.width, padding, k),
-      keepVisible(transform.applyY(point.y) - point.y * k, top, bottom, size.height, padding, k), k);
+    transformTo(keepVisible(transform.applyX(point.x) - point.x * k, point.x, nodeWidth / 2, left, right, size.width, padding, k),
+      keepVisible(transform.applyY(point.y) - point.y * k, point.y, nodeHeight / 2, top, bottom, size.height, padding, k), k);
+  }
+
+  function keepGraphInView() {
+    const transform = d3.zoomTransform(element);
+    if (!points.length || nearestVisiblePoint(transform)) return;
+    const bounds = world.node().getBBox();
+    const center = (translation, length, start, span) =>
+      length / 2 - Math.max(start, Math.min((length / 2 - translation) / transform.k, start + span)) * transform.k;
+    transformTo(center(transform.x, size.width, bounds.x, bounds.width),
+      center(transform.y, size.height, bounds.y, bounds.height), transform.k);
   }
 
   function syncViewport() {
@@ -566,14 +601,14 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
     const snapshot = captureViewport();
     size = next;
     if (!points.length) return true;
-    if (detailViewport) {
-      restoreViewport(snapshot);
-      revealDetail(detailScale, true);
-    } else if (fitMode === "full") {
+    if (fitMode === "full") {
       fitGraph();
     } else {
       const k = fitMode === "default" ? fitScale(world.node().getBBox()) : snapshot.transform.k;
       restoreViewport(snapshot, k);
+      if (detailViewport && !detailViewport.manual) {
+        revealDetail(detailAnchor(), detailViewport.transform.k, { includeOverview: true });
+      }
     }
     return true;
   }
@@ -589,6 +624,7 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
       if (!points.includes(p)) return;
       activeDrag = true;
       fitMode = null;
+      if (detailViewport) detailViewport.layoutChanged = true;
       p.x = event.x;
       p.y = event.y;
       offsets.set(p.key, { x: p.x - p.layoutX, y: p.y - p.layoutY });
@@ -619,37 +655,56 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
       .attr("aria-pressed", (p) => String(p.key === active));
   }
 
-  function focusDetail(key, opening, reveal) {
+  function focusDetail(key, ruleId, opening, reveal) {
     selectedKey = key;
     highlight();
-    if (!syncViewport() && reveal) revealDetail(d3.zoomTransform(element).k, opening);
+    const point = pointIndex.get(key);
+    if (point) detailViewport.focus = { point, ruleId };
+    if (reveal && point) {
+      detailViewport.manual = false;
+      fitMode = null;
+    }
+    if (!syncViewport() && (reveal || !detailViewport.manual)) {
+      revealDetail(point, d3.zoomTransform(element).k, { includeOverview: opening, keepScale: !reveal });
+    }
   }
 
   function saveViewport() {
     syncViewport();
-    detailViewport = captureViewport();
-    detailScale = detailViewport.transform.k;
+    detailViewport = { ...captureViewport(), fitMode };
   }
 
   function closeDetail(restore) {
     const snapshot = detailViewport;
+    const current = captureViewport();
+    const anchor = detailAnchor();
     detailViewport = undefined;
     selectedKey = undefined;
     highlight();
     if (!restore || !snapshot) return;
     size = measure();
-    fitMode = snapshot.fitMode;
-    restoreViewport(snapshot);
+    if (snapshot.manual || snapshot.layoutChanged) {
+      fitMode = null;
+      restoreViewport(current, snapshot.manual ? current.transform.k : snapshot.transform.k);
+      if (!snapshot.manual) revealDetail(anchor, snapshot.transform.k);
+    } else {
+      fitMode = snapshot.fitMode;
+      restoreViewport(snapshot, snapshot.transform.k);
+      revealDetail(anchor, snapshot.transform.k, { keepScale: true });
+    }
+    if (!snapshot.manual && !anchor) keepGraphInView();
   }
 
-  function render(layout, { reset = false, keepScale = false, eonid = "" } = {}) {
-    const snapshot = reset ? null : captureViewport(Boolean(detailViewport));
+  function render(layout, { reset = false, keepScale = false, anchorKey, eonid = "" } = {}) {
+    const snapshot = reset ? null : captureViewport();
+    const focus = !detailViewport?.manual && detailViewport?.focus;
+    const previousAnchor = focus ? detailAnchor() : undefined;
+    const branchOwner = !detailViewport?.manual && pointIndex.get(anchorKey);
+    const nearbyAnchor = snapshot && (onCanvas(branchOwner, snapshot.transform)
+      ? branchOwner : nearestVisiblePoint(snapshot.transform));
     const previousPoints = points;
     if (reset) offsets.clear();
-    if (keepScale) {
-      fitMode = null;
-      if (detailViewport) detailViewport.fitMode = null;
-    }
+    if (keepScale) fitMode = null;
     points = layout.points;
     pointIndex = new Map(points.map((point) => [point.key, point]));
     links = layout.links;
@@ -669,10 +724,12 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
         p.y += offset.y;
       }
     }
-    const savedAnchor = detailViewport?.anchor;
-    if (keepScale && savedAnchor && !pointIndex.has(savedAnchor.key)) {
-      const current = survivingAnchor(savedAnchor);
-      detailViewport.anchor = current && { ...current, x: savedAnchor.x, y: savedAnchor.y };
+    const layoutChanged = points.length !== previousPoints.length || previousPoints.some((before) => {
+      const after = pointIndex.get(before.key);
+      return !after || before.x !== after.x || before.y !== after.y;
+    });
+    if (detailViewport && layoutChanged) {
+      detailViewport.layoutChanged = true;
     }
     const sections = sectionLayer.selectAll(".group-section").data(layout.groupSections, (d) => d.key).join((enter) => {
       const section = enter.append("g").attr("class", "group-section");
@@ -789,8 +846,13 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
       fitMode = "default";
       fitGraph();
     } else {
-      restoreViewport(snapshot, snapshot.transform.k, previousPoints);
-      syncViewport();
+      const anchors = survivingAnchor(previousAnchor, focus?.ruleId);
+      restoreViewport(snapshot, snapshot.transform.k, anchors.length ? anchors : survivingAnchor(nearbyAnchor));
+      const resized = syncViewport();
+      if (!resized && layoutChanged && focus) {
+        const anchor = detailAnchor();
+        revealDetail(anchor, snapshot.transform.k, { keepScale: true });
+      }
     }
   }
 
@@ -867,14 +929,15 @@ function graphView(element, selectNode, selectRelation, nodeControl, toggleBranc
     closeDetail,
     fit() {
       size = measure();
+      if (detailViewport) detailViewport.manual = false;
       fitMode = "full";
       fitGraph();
     },
     scale(factor) {
       syncViewport();
-      fitMode = null;
+      const before = d3.zoomTransform(element);
       svg.call(zoom.scaleBy, factor);
-      if (detailViewport) detailScale = d3.zoomTransform(element).k;
+      if (d3.zoomTransform(element).k !== before.k) recordManualView();
     },
   };
 }
